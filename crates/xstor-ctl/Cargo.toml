@@ -1,0 +1,9 @@
+[package]
+name = "xstor-ctl"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tokio.workspace = true
+xstor-core.workspace = true
+xstor-cluster.workspace = true

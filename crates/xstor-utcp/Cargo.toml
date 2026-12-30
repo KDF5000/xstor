@@ -1,0 +1,9 @@
+[package]
+name = "xstor-utcp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+xstor-core.workspace = true
+xstor-engine.workspace = true
+libc.workspace = true

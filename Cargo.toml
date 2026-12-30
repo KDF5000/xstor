@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xstor-core",
+    "crates/xstor-io",
+    "crates/xstor-engine",
+    "crates/xstor-utcp",
+    "crates/xstor-cluster",
+    "crates/xstor-server",
+    "crates/xstor-ctl",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["xstor contributors"]
+license = "Apache-2.0"
+
+[workspace.dependencies]
+libc = "0.2.153"
+io-uring = "0.6.3"
+bitflags = "1.3.2"
+tokio = { version = "=1.37.0", features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+bytes = "1"
+xstor-core = { path = "crates/xstor-core" }
+xstor-io = { path = "crates/xstor-io" }
+xstor-engine = { path = "crates/xstor-engine" }
+xstor-utcp = { path = "crates/xstor-utcp" }
+xstor-cluster = { path = "crates/xstor-cluster" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

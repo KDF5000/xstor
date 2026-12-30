@@ -1,0 +1,8 @@
+[package]
+name = "xstor-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+xstor-core.workspace = true
+xstor-io.workspace = true

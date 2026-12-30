@@ -1,0 +1,14 @@
+[package]
+name = "xstor-io"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+# Enable linking against native SPDK C libraries (libspdk_nvme, libspdk_env_dpdk, etc.)
+spdk = []
+
+[dependencies]
+xstor-core.workspace = true
+io-uring.workspace = true
+libc.workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "xstor-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+xstor-core.workspace = true
+xstor-io.workspace = true
+xstor-engine.workspace = true
+xstor-utcp.workspace = true
+xstor-cluster.workspace = true

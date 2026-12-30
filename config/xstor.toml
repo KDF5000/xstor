@@ -1,0 +1,36 @@
+# xstor Single-Process Heterogeneous Multi-Disk Configuration
+# Supports managing arbitrary numbers of NVMe SSDs in ONE xstor-server process,
+# where each disk independently chooses its deployment profile:
+#   - ext4-direct : POSIX O_DIRECT over mounted ext4 filesystem
+#   - raw-uring   : Path A — Raw NVMe block device (/dev/nvmeXn1) + io_uring ReadFixed/WriteFixed
+#   - spdk-nvme   : Path B — SPDK userspace poll-mode NVMe (raw block or PCIe VFIO trtype:PCIe)
+
+[node]
+listen = "0.0.0.0:9100"
+default_shards = 8
+default_queue_depth = 256
+verify_checksums = true
+nvme_mdts_kb = 128
+
+[[disks]]
+id = 0
+profile = "ext4-direct"
+device = "/data01/xstor_d0.img"
+capacity_mb = 3072
+shards = 8
+
+[[disks]]
+id = 1
+profile = "raw-uring"
+device = "/dev/nvme11n1p1"
+shards = 8
+queue_depth = 256
+polling = false
+
+[[disks]]
+id = 2
+profile = "spdk-nvme"
+device = "/dev/nvme12n1p1"
+shards = 8
+queue_depth = 256
+polling = true
