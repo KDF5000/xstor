@@ -299,7 +299,7 @@ fn bind_reuseport_udp(addr: &str) -> Result<RawFd> {
 /// Zero-allocation FNV-1a bucket index extraction directly from ANY single-key wire-encoded
 /// Delta record (`UpsertCompact = 3`, `DeleteBlob = 2`, `AppendStripe = 5`, `ReplaceLastStripe = 6`,
 /// `SealBlob = 7`, `PatchReplica = 8`), matching `fsm_bucket_idx("{bucket}/{key}")` bit-for-bit!
-/// Returns `None` for cross-key ops (`RenameBlob = 4`) or legacy `UpsertBlob = 1`.
+/// Returns `None` for cross-key ops (`RenameBlob = 4`) or unknown opcodes.
 #[inline]
 fn single_key_delta_bucket_idx(raw: &[u8]) -> Option<usize> {
     if raw.len() < 14 {
@@ -1021,7 +1021,6 @@ enum MetaOp {
 
 #[repr(u8)]
 enum DeltaOp {
-    UpsertBlob = 1,
     DeleteBlob = 2,
     /// Zero-allocation compact initial-create delta (`CreateBlob`, ~75B).
     UpsertCompact = 3,
@@ -2303,53 +2302,6 @@ impl MetaState {
                 self.next_blob_id.fetch_max(blob_id + 1, Ordering::Relaxed);
                 self.epoch.fetch_max(ep, Ordering::Relaxed);
             }
-            x if x == DeltaOp::UpsertBlob as u8 => {
-                // Backward-compatible legacy delta decoder
-                let blob_id = dec.u64()?;
-                let owner_client_id = dec.u64()?;
-                let mat = dec.blob_meta()?;
-                let fk = BlobMeta::full_key(&mat.bucket, &mat.key);
-                let mut compact_chunks = Vec::with_capacity(mat.chunks.len());
-                for c in &mat.chunks {
-                    let (cid, pid) = self.intern_replicas(&c.replicas);
-                    let seq = cid & 0x0000_FFFF_FFFF_FFFF;
-                    self.next_local_chunk_seq.fetch_max(seq + 1, Ordering::Relaxed);
-                    compact_chunks.push(CompactStripe {
-                        chunk_id: cid,
-                        placement_id: pid,
-                        size: c.size as u32,
-                    });
-                }
-                let cb = CompactBlob {
-                    blob_id,
-                    last_epoch: ep,
-                    bucket: mat.bucket,
-                    key: mat.key,
-                    state: mat.state,
-                    owner_client_id,
-                    size: mat.size,
-                    version: mat.version,
-                    chunk_size: mat.chunk_size,
-                    storage_profile: mat.storage_profile,
-                    chunks: compact_chunks,
-                };
-                let bidx = fsm_bucket_idx(&fk);
-                let dict = self.placement.read().unwrap();
-                let mut bkt = self.buckets[bidx].write().unwrap();
-                if let Some(existing) = bkt.blobs.get(&fk) {
-                    if existing.last_epoch >= ep {
-                        return Ok(());
-                    }
-                }
-                if let Some(old) = bkt.blobs.remove(&fk) {
-                    bkt.unindex_blob(&old, &dict);
-                }
-                bkt.index_blob(&fk, &cb, &dict);
-                bkt.mark_dirty(&fk);
-                bkt.blobs.insert(fk, cb);
-                self.next_blob_id.fetch_max(blob_id + 1, Ordering::Relaxed);
-                self.epoch.fetch_max(ep, Ordering::Relaxed);
-            }
             x if x == DeltaOp::DeleteBlob as u8 => {
                 let fk = dec.str()?;
                 let trash_id = dec.u64().unwrap_or(0);
@@ -2856,12 +2808,13 @@ impl MetaState {
                 chunks,
             };
             new_buckets[bidx].index_blob(&fk, &b, &new_dict);
+            new_buckets[bidx].mark_dirty(&fk);
             new_buckets[bidx].blobs.insert(fk, b);
         }
 
-        // Backward-compatible Trash / Recycle Bin recovery (v3 snapshot section).
-        if let Ok(n_trash) = dec.u32() {
-            for _ in 0..(n_trash as usize) {
+        // Trash / Recycle Bin section.
+        let n_trash = dec.u32()? as usize;
+        for _ in 0..n_trash {
                 let trash_id = dec.u64()?;
                 let deleted_at_ms = dec.u64()?;
                 let expire_at_ms = dec.u64()?;
@@ -2914,7 +2867,6 @@ impl MetaState {
                     },
                 );
                 new_buckets[bidx].trash_by_key.insert(fk_tr, trash_id);
-            }
         }
 
         {
@@ -2929,12 +2881,6 @@ impl MetaState {
         self.next_blob_id.store(next_blob_id.max(1), Ordering::Relaxed);
         self.next_local_chunk_seq.fetch_max(max_seq, Ordering::Relaxed);
         Ok(epoch)
-    }
-
-    fn decode_all(raw: &[u8]) -> Result<Self> {
-        let st = Self::new();
-        st.decode_into(raw)?;
-        Ok(st)
     }
 }
 
@@ -3020,35 +2966,8 @@ impl MetaStateMachine {
         let (a, b, wal) = (base, base + 1, base + 2);
 
         let st = match load_ab_snapshot(store, a, b) {
-            Some((_, raw)) => {
-                let is_lsm = raw.len() >= 4
-                    && u32::from_le_bytes(raw[0..4].try_into().unwrap()) == LSM_MANIFEST_MAGIC;
-                if is_lsm {
-                    MetaState::decode_lsm_manifest(Arc::clone(store), shard_id, &raw)
-                        .unwrap_or_else(|_| MetaState::new_with_store(shard_id, Some(Arc::clone(store))))
-                } else {
-                    let legacy = MetaState::decode_all(&raw).unwrap_or_else(|_| MetaState::new());
-                    let st = MetaState::new_with_store(shard_id, Some(Arc::clone(store)));
-                    st.epoch.store(legacy.epoch.load(Ordering::Relaxed), Ordering::Relaxed);
-                    st.next_blob_id
-                        .store(legacy.next_blob_id.load(Ordering::Relaxed), Ordering::Relaxed);
-                    st.next_local_chunk_seq.store(
-                        legacy.next_local_chunk_seq.load(Ordering::Relaxed),
-                        Ordering::Relaxed,
-                    );
-                    {
-                        let d = legacy.placement.read().unwrap();
-                        *st.placement.write().unwrap() = d.clone();
-                        st.publish_placement_snapshot(&d);
-                    }
-                    for i in 0..NUM_FSM_SHARDS {
-                        let mut src = legacy.buckets[i].write().unwrap();
-                        let mut dst = st.buckets[i].write().unwrap();
-                        std::mem::swap(&mut *src, &mut *dst);
-                    }
-                    st
-                }
-            }
+            Some((_, raw)) => MetaState::decode_lsm_manifest(Arc::clone(store), shard_id, &raw)
+                .unwrap_or_else(|_| MetaState::new_with_store(shard_id, Some(Arc::clone(store)))),
             None => MetaState::new_with_store(shard_id, Some(Arc::clone(store))),
         };
 
@@ -3089,8 +3008,8 @@ impl RaftStateMachine for MetaStateMachine {
             return Ok(());
         }
         self.state.lsm.clear(self.backing_store.as_deref());
-        let epoch = self.state.decode_into(data)?;
-        self.persist_checkpoint(data, epoch);
+        self.state.decode_into(data)?;
+        self.persist_lsm_checkpoint();
         Ok(())
     }
 
