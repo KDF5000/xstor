@@ -1665,6 +1665,7 @@ mod tests {
                     free_bytes: 32 * 1024 * 1024,
                     alive: true,
                     last_heartbeat_ms: 0,
+                    role: crate::types::DiskRole::Any,
                 })
                 .unwrap();
         }
@@ -1799,6 +1800,7 @@ mod tests {
                     free_bytes: 32 * 1024 * 1024,
                     alive: true,
                     last_heartbeat_ms: 0,
+                    role: crate::types::DiskRole::Any,
                 })
                 .unwrap();
         }
@@ -1930,6 +1932,7 @@ mod tests {
                     free_bytes: 32 * 1024 * 1024,
                     alive: true,
                     last_heartbeat_ms: 0,
+                    role: crate::types::DiskRole::Any,
                 })
                 .unwrap();
         }
@@ -2045,6 +2048,7 @@ mod tests {
                         free_bytes: 32 * 1024 * 1024,
                         alive: true,
                         last_heartbeat_ms: 0,
+                        role: crate::types::DiskRole::Any,
                     })
                     .unwrap();
             }
@@ -2199,6 +2203,206 @@ mod tests {
             reader_cli.get_blob("wal", "orphan.log").unwrap(),
             orphan_data
         );
+
+        meta_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        root_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for s in d_stops {
+            s.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let _ = m_h.join();
+        let _ = r_h.join();
+        for h in d_handles {
+            let _ = h.join();
+        }
+        for p in temp_imgs {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn test_disk_role_isolation_and_custodian_drain() {
+        use std::thread;
+        use xstor_core::{DeploymentProfile, EngineConfig, IoBackendKind};
+
+        let pid = std::process::id();
+        let base_port = 19700 + (pid % 1000) as u16;
+        let root_addr = format!("127.0.0.1:{}", base_port);
+        let meta_addr = format!("127.0.0.1:{}", base_port + 1);
+
+        let root_srv = Arc::new(
+            RootServer::new(root_addr.clone(), vec![root_addr.clone()], None).expect("start root"),
+        );
+        let root_stop = root_srv.stop_handle();
+        let r_srv = Arc::clone(&root_srv);
+        let r_h = thread::spawn(move || {
+            let _ = r_srv.serve();
+        });
+        thread::sleep(Duration::from_millis(80));
+        let root_cli = RootClient::new(&root_addr);
+
+        let mut d_stops = Vec::new();
+        let mut d_handles = Vec::new();
+        let mut temp_imgs = Vec::new();
+        let mut node_addrs = Vec::new();
+
+        // 4 nodes, each with:
+        // - disk0: role=Data (clean data disk)
+        // - disk1: role=Meta (dedicated meta disk; NEVER receives user data!)
+        for node_id in 1..=4u32 {
+            let p0 = format!("/tmp/xstor_role_n{}_d0_{}.img", node_id, pid);
+            let p1 = format!("/tmp/xstor_role_n{}_d1_{}.img", node_id, pid);
+            let _ = std::fs::remove_file(&p0);
+            let _ = std::fs::remove_file(&p1);
+            temp_imgs.push(p0.clone());
+            temp_imgs.push(p1.clone());
+
+            let specs = vec![
+                DiskSpec {
+                    disk_id: 0,
+                    profile: DeploymentProfile::Ext4Direct,
+                    role: crate::types::DiskRole::Data,
+                    config: EngineConfig {
+                        device_path: p0,
+                        capacity_bytes: 32 * 1024 * 1024,
+                        num_shards: 2,
+                        backend: IoBackendKind::DirectPosix,
+                        direct_io: false,
+                        enable_trim: false,
+                        ..EngineConfig::default()
+                    },
+                },
+                DiskSpec {
+                    disk_id: 1,
+                    profile: DeploymentProfile::Ext4Direct,
+                    role: crate::types::DiskRole::Meta,
+                    config: EngineConfig {
+                        device_path: p1,
+                        capacity_bytes: 32 * 1024 * 1024,
+                        num_shards: 2,
+                        backend: IoBackendKind::DirectPosix,
+                        direct_io: false,
+                        enable_trim: false,
+                        ..EngineConfig::default()
+                    },
+                },
+            ];
+            let multi = Arc::new(MultiDiskStore::open(specs).unwrap());
+            let d_srv = Arc::new(
+                UtcpStorageServer::bind_multi("127.0.0.1:0", multi, UtcpConfig::default()).unwrap(),
+            );
+            let d_addr = d_srv.local_addr().unwrap().to_string();
+            node_addrs.push(d_addr.clone());
+            d_stops.push(d_srv.stop_handle());
+            d_handles.push(thread::spawn(move || {
+                let _ = d_srv.serve();
+            }));
+
+            for (did, role) in [(0u32, crate::types::DiskRole::Data), (1u32, crate::types::DiskRole::Meta)] {
+                root_cli
+                    .register_disk(&DiskInfo {
+                        node_id,
+                        rack: format!("rack-{}", node_id),
+                        data_addr: d_addr.clone(),
+                        disk_id: did,
+                        profile: "ext4-direct".into(),
+                        capacity_bytes: 32 * 1024 * 1024,
+                        free_bytes: 30 * 1024 * 1024,
+                        alive: true,
+                        last_heartbeat_ms: 0,
+                        role,
+                    })
+                    .unwrap();
+            }
+        }
+
+        // 1. Verify Root schedules Meta-Shard strictly onto `DiskRole::Meta` (disk1)!
+        let scheduled = root_cli.schedule_meta_shard(1, "", "", 3, 29010).unwrap();
+        assert_eq!(scheduled.placements.len(), 3);
+        assert!(
+            scheduled.placements.iter().all(|p| p.disk_id == 1),
+            "Root must schedule Meta-Shard strictly on role=Meta disks (disk1), got {:?}",
+            scheduled.placements
+        );
+
+        // Start a real Meta-Shard 0 so we can write a 3-replica user blob onto Data disks (disk0).
+        let meta_srv = Arc::new(
+            MetaShardServer::new(
+                0,
+                meta_addr.clone(),
+                "".into(),
+                "".into(),
+                vec![meta_addr.clone()],
+                root_addr.clone(),
+                None,
+            )
+            .unwrap(),
+        );
+        let meta_stop = meta_srv.stop_handle();
+        let m_srv = Arc::clone(&meta_srv);
+        let m_h = thread::spawn(move || {
+            let _ = m_srv.serve();
+        });
+        root_cli
+            .register_meta_shard(&MetaShardRoute {
+                shard_id: 0,
+                start_key: "".into(),
+                end_key: "".into(),
+                leader_addr: meta_addr.clone(),
+                peer_addrs: vec![meta_addr.clone()],
+                placements: vec![],
+                epoch: 1,
+            })
+            .unwrap();
+        thread::sleep(Duration::from_millis(100));
+
+        // 2. Write a 3-replica user blob -> MUST land strictly on `DiskRole::Data` (disk0), NEVER disk1!
+        let cli = BlobClient::connect(&root_addr, 3).unwrap();
+        let payload = vec![0xABu8; 16 * 1024];
+        cli.put_blob("drain-bkt", "obj-1", &payload).unwrap();
+        let st_before = cli.stat_blob("drain-bkt", "obj-1").unwrap();
+        assert!(
+            st_before.chunks[0].replicas.iter().all(|r| r.disk_id == 0),
+            "User data must NEVER land on role=Meta disks (disk1), got {:?}",
+            st_before.chunks[0].replicas
+        );
+
+        // 3. Simulate Meta failover fallback borrowing one of those Data disks (re-registering it as Meta)!
+        let borrowed = st_before.chunks[0].replicas[0].clone();
+        root_cli
+            .register_disk(&DiskInfo {
+                node_id: borrowed.node_id,
+                rack: format!("rack-{}", borrowed.node_id),
+                data_addr: borrowed.data_addr.clone(),
+                disk_id: borrowed.disk_id,
+                profile: "ext4-direct".into(),
+                capacity_bytes: 32 * 1024 * 1024,
+                free_bytes: 30 * 1024 * 1024,
+                alive: true,
+                last_heartbeat_ms: 0,
+                role: crate::types::DiskRole::Meta,
+            })
+            .unwrap();
+
+        // 4. Run Custodian once -> Background Drain MUST copy chunk off borrowed disk onto a clean Data disk,
+        //    swap metadata atomically, and preserve byte-for-byte data integrity!
+        let custodian = CustodianService::new(CustodianConfig {
+            root_addr: root_addr.clone(),
+            max_drain_per_cycle: 8,
+            ..CustodianConfig::default()
+        });
+        custodian.run_once().unwrap();
+        assert_eq!(custodian.drained_count(), 1, "Custodian must drain the user chunk off Meta disk");
+
+        let st_after = cli.stat_blob("drain-bkt", "obj-1").unwrap();
+        assert!(
+            st_after.chunks[0]
+                .replicas
+                .iter()
+                .all(|r| !(r.node_id == borrowed.node_id && r.disk_id == borrowed.disk_id)),
+            "Drained Meta disk must no longer hold user chunk, got {:?}",
+            st_after.chunks[0].replicas
+        );
+        assert_eq!(cli.get_blob("drain-bkt", "obj-1").unwrap(), payload);
 
         meta_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         root_stop.store(true, std::sync::atomic::Ordering::Relaxed);

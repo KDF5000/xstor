@@ -168,9 +168,17 @@ impl RootState {
             })
             .cloned()
             .collect();
-        // Sort by (existing meta load, node_id, disk_id) so Meta-Shards spread evenly across disks!
+        // Sort by (role priority: Meta < Any < Data, existing meta load, node_id, disk_id)
+        // so dedicated `role=meta` disks are strictly preferred, while still allowing automatic
+        // fallback to `Any`/`Data` disks on extreme failover (followed by Custodian background Drain!).
         candidates.sort_by_key(|d| {
+            let role_prio: u8 = match d.role {
+                crate::types::DiskRole::Meta => 0,
+                crate::types::DiskRole::Any => 1,
+                crate::types::DiskRole::Data => 2,
+            };
             (
+                role_prio,
                 *disk_load.get(&(d.node_id, d.disk_id)).unwrap_or(&0),
                 d.node_id,
                 d.disk_id,
@@ -646,11 +654,17 @@ impl RootServer {
                 let (cid, chosen) = {
                     let mut st = self.sm.state.write().unwrap();
                     let now = now_ms();
+                    let meta_disks: HashSet<(NodeId, DiskId)> = st
+                        .meta_shards
+                        .values()
+                        .flat_map(|ms| ms.placements.iter().map(|p| (p.node_id, p.disk_id)))
+                        .collect();
                     let mut candidates: Vec<DiskInfo> = st
                         .disks
                         .values()
                         .filter(|d| {
                             d.alive
+                                && d.role != crate::types::DiskRole::Meta
                                 && !exclude_nodes.contains(&d.node_id)
                                 && now.saturating_sub(d.last_heartbeat_ms) <= 6_000
                                 && d.free_bytes >= 64 * 1024
@@ -659,6 +673,18 @@ impl RootServer {
                         })
                         .cloned()
                         .collect();
+                    if !meta_disks.is_empty() {
+                        let non_meta: Vec<DiskInfo> = candidates
+                            .iter()
+                            .filter(|d| !meta_disks.contains(&(d.node_id, d.disk_id)))
+                            .cloned()
+                            .collect();
+                        let distinct_non_meta_nodes: HashSet<NodeId> =
+                            non_meta.iter().map(|d| d.node_id).collect();
+                        if distinct_non_meta_nodes.len() >= count as usize {
+                            candidates = non_meta;
+                        }
+                    }
                     // Stable order by (node_id, disk_id), then rotate by alloc_cursor so
                     // consecutive 64 MiB stripes spread evenly across ALL racks, nodes, and disks!
                     candidates.sort_by_key(|d| (d.node_id, d.disk_id));

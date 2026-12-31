@@ -28,6 +28,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use xstor_core::{crc32c, ChunkId, DiskId, Result, XstorError};
 use xstor_engine::ChunkStore;
 
+use crate::meta_lsm::{LsmValue, MetaLsmEngine, LSM_MANIFEST_MAGIC};
 use crate::raft::{RaftGroup, RaftStateMachine};
 use crate::root::RootClient;
 use crate::types::{
@@ -527,6 +528,7 @@ impl LeaderApplyOp {
                     bkt.unindex_blob(&old, &dict);
                 }
                 bkt.index_blob(&fk, &blob, &dict);
+                bkt.mark_dirty(&fk);
                 bkt.blobs.insert(fk, blob);
                 state.next_blob_id.fetch_max(blob_id + 1, Ordering::Relaxed);
                 state.epoch.fetch_max(ep, Ordering::Relaxed);
@@ -559,6 +561,7 @@ impl LeaderApplyOp {
                         b.state = BlobState::Committed;
                         b.owner_client_id = 0;
                     }
+                    bkt.mark_dirty(&fk);
                 }
                 state.epoch.fetch_max(ep, Ordering::Relaxed);
             }
@@ -1209,6 +1212,10 @@ struct TrashEntry {
 /// One of 32 independent FSM shards: eliminates global write-lock contention for linear scaling!
 struct FsmBucket {
     blobs: BTreeMap<String, CompactBlob>,
+    /// Keys deleted while older SSTables exist on disk (prevents resurrection on read).
+    tombstones: HashSet<String>,
+    /// Keys mutated (inserted/updated/deleted) since the last incremental LSM L0 flush.
+    dirty_keys: HashSet<String>,
     trash: BTreeMap<u64, TrashEntry>,
     /// O(1) secondary index: `full_key -> latest trash_id` (eliminates O(N) linear scan in `RestoreTrash`).
     trash_by_key: HashMap<String, u64>,
@@ -1220,10 +1227,28 @@ impl FsmBucket {
     fn new() -> Self {
         Self {
             blobs: BTreeMap::new(),
+            tombstones: HashSet::new(),
+            dirty_keys: HashSet::new(),
             trash: BTreeMap::new(),
             trash_by_key: HashMap::new(),
             id_to_key: HashMap::new(),
             disk_index: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn mark_dirty(&mut self, full_key: &str) {
+        if !self.tombstones.is_empty() {
+            self.tombstones.remove(full_key);
+        }
+        self.dirty_keys.insert(full_key.to_string());
+    }
+
+    #[inline]
+    fn mark_deleted(&mut self, full_key: &str, has_ssts: bool) {
+        self.dirty_keys.insert(full_key.to_string());
+        if has_ssts {
+            self.tombstones.insert(full_key.to_string());
         }
     }
 
@@ -1274,11 +1299,25 @@ struct MetaState {
     inflight_latch: Arc<InflightKeyLatch>,
     idemp: Arc<IdempotencyTable>,
     reported_bad: RwLock<HashSet<(String, u32, NodeId, DiskId)>>,
+    /// Purpose-built ChunkStore-backed LSM-Tree (SSTables + Bloom + Sparse Index + BlockCache).
+    lsm: Arc<MetaLsmEngine>,
+    /// Optional local `ChunkStore` backing SSTable reads/flushes/compactions.
+    backing_store: Option<Arc<ChunkStore>>,
+    /// Maximum active in-RAM MemTable entries before cold entries are evicted to NVMe SSTables.
+    memtable_max_entries: usize,
 }
 
 impl MetaState {
     fn new() -> Self {
+        Self::new_with_store(0, None)
+    }
+
+    fn new_with_store(shard_id: MetaShardId, backing_store: Option<Arc<ChunkStore>>) -> Self {
         let initial_dict = PlacementDict::new();
+        let memtable_max_entries = std::env::var("XSTOR_META_MEMTABLE_MAX_ENTRIES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(500_000);
         Self {
             epoch: AtomicU64::new(1),
             next_blob_id: AtomicU64::new(1),
@@ -1291,7 +1330,310 @@ impl MetaState {
             inflight_latch: InflightKeyLatch::new(),
             idemp: IdempotencyTable::new(),
             reported_bad: RwLock::new(HashSet::new()),
+            lsm: Arc::new(MetaLsmEngine::new(shard_id)),
+            backing_store,
+            memtable_max_entries,
         }
+    }
+
+    fn encode_compact_blob_entry(b: &CompactBlob) -> Vec<u8> {
+        let mut enc = Encoder::new();
+        enc.u64(b.blob_id);
+        enc.str(&b.bucket);
+        enc.str(&b.key);
+        enc.u8(b.state as u8);
+        enc.u64(b.owner_client_id);
+        enc.u64(b.size);
+        enc.u64(b.version);
+        enc.u64(b.chunk_size);
+        enc.str(&b.storage_profile);
+        enc.u32(b.chunks.len() as u32);
+        for cs in &b.chunks {
+            enc.u64(cs.chunk_id);
+            enc.u32(cs.placement_id);
+            enc.u32(cs.size);
+        }
+        enc.into_bytes()
+    }
+
+    fn decode_compact_blob_entry(raw: &[u8], epoch: u64) -> Result<CompactBlob> {
+        let mut dec = Decoder::new(raw);
+        let blob_id = dec.u64()?;
+        let bucket = dec.str()?;
+        let key = dec.str()?;
+        let state = BlobState::from_u8(dec.u8()?).unwrap_or(BlobState::Committed);
+        let owner_client_id = dec.u64()?;
+        let size = dec.u64()?;
+        let version = dec.u64()?;
+        let chunk_size = dec.u64()?;
+        let storage_profile = dec.str()?;
+        let n_c = dec.u32()? as usize;
+        let mut chunks = Vec::with_capacity(n_c);
+        for _ in 0..n_c {
+            chunks.push(CompactStripe {
+                chunk_id: dec.u64()?,
+                placement_id: dec.u32()?,
+                size: dec.u32()?,
+            });
+        }
+        Ok(CompactBlob {
+            blob_id,
+            last_epoch: epoch,
+            bucket,
+            key,
+            state,
+            owner_client_id,
+            size,
+            version,
+            chunk_size,
+            storage_profile,
+            chunks,
+        })
+    }
+
+    /// Cold-tier lookup in ChunkStore-backed LSM SSTables (Bloom Filter -> Sparse Index -> BlockCache).
+    fn lsm_get_blob(&self, fk: &str) -> Option<CompactBlob> {
+        let store = self.backing_store.as_ref()?;
+        match self.lsm.get(store, fk) {
+            Ok(Some(LsmValue::Put(raw))) => {
+                let ep = self.epoch.load(Ordering::Relaxed);
+                Self::decode_compact_blob_entry(&raw, ep).ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// Total active blob entries currently resident in the 32-way in-RAM MemTable.
+    fn active_memtable_entries(&self) -> usize {
+        self.buckets
+            .iter()
+            .map(|b| b.read().unwrap().blobs.len())
+            .sum()
+    }
+
+    /// Zero-2×-Memory LSM Checkpoint:
+    /// 1. Drains ONLY `dirty_keys` mutated since last flush into a sorted delta map.
+    /// 2. Streams that delta into a new immutable L0 SSTable Chunk (`O(1)` 4 KiB buffer!).
+    /// 3. If active MemTable exceeds `memtable_max_entries`, evicts flushed cold entries to NVMe SSTables.
+    /// 4. Triggers streaming K-way L0 -> L1 compaction when `L0 >= 4` (reclaiming old SSTable Chunks).
+    /// 5. Encodes a tiny few-KB `LsmManifest` (`LSM_MANIFEST_MAGIC`) for atomic A/B persistence!
+    fn flush_and_encode_lsm_manifest(&self) -> Result<Option<(Vec<u8>, u64)>> {
+        let Some(ref store) = self.backing_store else {
+            return Ok(None);
+        };
+
+        // Step 1: Collect ONLY dirty keys since last flush (never clones the whole BTreeMap!).
+        let mut delta: BTreeMap<String, LsmValue> = BTreeMap::new();
+        let mut flushed_clean_by_bucket: Vec<Vec<String>> = vec![Vec::new(); NUM_FSM_SHARDS];
+        for (bidx, bkt_lock) in self.buckets.iter().enumerate() {
+            let mut bkt = bkt_lock.write().unwrap();
+            if bkt.dirty_keys.is_empty() {
+                continue;
+            }
+            let dirty: Vec<String> = bkt.dirty_keys.drain().collect();
+            for fk in dirty {
+                if let Some(b) = bkt.blobs.get(&fk) {
+                    delta.insert(fk.clone(), LsmValue::Put(Self::encode_compact_blob_entry(b)));
+                    flushed_clean_by_bucket[bidx].push(fk);
+                } else {
+                    delta.insert(fk, LsmValue::Tombstone);
+                }
+            }
+        }
+
+        // Step 2: Stream delta into an immutable L0 SSTable Chunk (O(1) 4 KiB buffer).
+        if !delta.is_empty() {
+            self.lsm.flush_sorted_entries(store, delta)?;
+        }
+
+        // Step 3: Bounded-RAM MemTable eviction when active entries exceed `memtable_max_entries`.
+        let total_mem = self.active_memtable_entries();
+        if total_mem > self.memtable_max_entries && self.lsm.has_sstables() {
+            let mut to_evict = total_mem - self.memtable_max_entries;
+            for (bidx, bkt_lock) in self.buckets.iter().enumerate() {
+                if to_evict == 0 {
+                    break;
+                }
+                let mut bkt = bkt_lock.write().unwrap();
+                // Evict clean committed blobs that are safely persisted in SSTables.
+                let evict_keys: Vec<String> = bkt
+                    .blobs
+                    .iter()
+                    .filter(|(k, b)| {
+                        b.state == BlobState::Committed && !bkt.dirty_keys.contains(*k)
+                    })
+                    .take(to_evict)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in evict_keys {
+                    if bkt.blobs.remove(&k).is_some() {
+                        to_evict = to_evict.saturating_sub(1);
+                    }
+                }
+                let _ = &flushed_clean_by_bucket[bidx];
+            }
+        }
+
+        // Step 4: Streaming K-way L0 -> L1 compaction when L0 reaches trigger threshold.
+        let _ = self.lsm.maybe_compact(store, false);
+
+        // Step 5: Encode tiny A/B LSM Manifest (typically < 4 KiB!).
+        let epoch = self.epoch.load(Ordering::Relaxed);
+        let mut enc = Encoder::new();
+        enc.u32(LSM_MANIFEST_MAGIC);
+        enc.u64(epoch);
+        enc.u64(self.next_blob_id.load(Ordering::Relaxed));
+        enc.u64(self.next_local_chunk_seq.load(Ordering::Relaxed));
+        {
+            let dict = self.placement.read().unwrap();
+            enc.u32(dict.node_addrs.len() as u32);
+            for (&nid, addr) in &dict.node_addrs {
+                enc.u32(nid);
+                enc.str(addr);
+            }
+            enc.u32(dict.replica_sets.len() as u32);
+            for rs in &dict.replica_sets {
+                enc.u32(rs.len() as u32);
+                for s in rs {
+                    enc.u32(s.node_id);
+                    enc.u32(s.disk_id as u32);
+                }
+            }
+        }
+        self.lsm.encode_manifest(&mut enc);
+
+        // Persist Trash / Recycle Bin entries in the manifest.
+        let mut trash_cnt = 0u32;
+        for bkt in &self.buckets {
+            trash_cnt += bkt.read().unwrap().trash.len() as u32;
+        }
+        enc.u32(trash_cnt);
+        for bkt in &self.buckets {
+            let guard = bkt.read().unwrap();
+            for tr in guard.trash.values() {
+                enc.u64(tr.trash_id);
+                enc.u64(tr.deleted_at_ms);
+                enc.u64(tr.expire_at_ms);
+                let b = &tr.blob;
+                enc.u64(b.blob_id);
+                enc.str(&b.bucket);
+                enc.str(&b.key);
+                enc.u8(b.state as u8);
+                enc.u64(b.owner_client_id);
+                enc.u64(b.size);
+                enc.u64(b.version);
+                enc.u64(b.chunk_size);
+                enc.str(&b.storage_profile);
+                enc.u32(b.chunks.len() as u32);
+                for cs in &b.chunks {
+                    enc.u64(cs.chunk_id);
+                    enc.u32(cs.placement_id);
+                    enc.u32(cs.size);
+                }
+            }
+        }
+
+        Ok(Some((enc.into_bytes(), epoch)))
+    }
+
+    /// Fast O(SST_count) recovery from an LSM Manifest (opens ONLY SSTable footers/indices/blooms!).
+    fn decode_lsm_manifest(
+        store: Arc<ChunkStore>,
+        shard_id: MetaShardId,
+        raw: &[u8],
+    ) -> Result<Self> {
+        let mut dec = Decoder::new(raw);
+        let magic = dec.u32()?;
+        if magic != LSM_MANIFEST_MAGIC {
+            return Err(XstorError::Corruption("bad LSM manifest magic".into()));
+        }
+        let epoch = dec.u64()?;
+        let next_blob_id = dec.u64()?;
+        let next_chunk_seq = dec.u64()?;
+
+        let mut new_dict = PlacementDict::new();
+        let n_nodes = dec.u32()? as usize;
+        for _ in 0..n_nodes {
+            let nid = dec.u32()?;
+            let addr = dec.str()?;
+            new_dict.node_addrs.insert(nid, addr);
+        }
+        let n_rs = dec.u32()? as usize;
+        for _ in 0..n_rs {
+            let k = dec.u32()? as usize;
+            let mut slots = Vec::with_capacity(k);
+            for _ in 0..k {
+                let node_id = dec.u32()?;
+                let disk_id = dec.u32()? as u16;
+                slots.push(DiskSlot { node_id, disk_id });
+            }
+            new_dict.intern_placement(slots);
+        }
+
+        let st = Self::new_with_store(shard_id, Some(Arc::clone(&store)));
+        st.lsm.load_manifest(&store, &mut dec)?;
+
+        if let Ok(n_trash) = dec.u32() {
+            for _ in 0..(n_trash as usize) {
+                let trash_id = dec.u64()?;
+                let deleted_at_ms = dec.u64()?;
+                let expire_at_ms = dec.u64()?;
+                let blob_id = dec.u64()?;
+                let bucket = dec.str()?;
+                let key = dec.str()?;
+                let state = BlobState::from_u8(dec.u8()?).unwrap_or(BlobState::Deleted);
+                let owner_client_id = dec.u64()?;
+                let size = dec.u64()?;
+                let version = dec.u64()?;
+                let chunk_size = dec.u64()?;
+                let storage_profile = dec.str()?;
+                let n_c = dec.u32()? as usize;
+                let mut chunks = Vec::with_capacity(n_c);
+                for _ in 0..n_c {
+                    chunks.push(CompactStripe {
+                        chunk_id: dec.u64()?,
+                        placement_id: dec.u32()?,
+                        size: dec.u32()?,
+                    });
+                }
+                let fk = BlobMeta::full_key(&bucket, &key);
+                let bidx = fsm_bucket_idx(&fk);
+                let mut bkt = st.buckets[bidx].write().unwrap();
+                bkt.trash_by_key.insert(fk, trash_id);
+                bkt.trash.insert(
+                    trash_id,
+                    TrashEntry {
+                        trash_id,
+                        deleted_at_ms,
+                        expire_at_ms,
+                        blob: CompactBlob {
+                            blob_id,
+                            last_epoch: epoch,
+                            bucket,
+                            key,
+                            state,
+                            owner_client_id,
+                            size,
+                            version,
+                            chunk_size,
+                            storage_profile,
+                            chunks,
+                        },
+                    },
+                );
+            }
+        }
+
+        {
+            let mut d = st.placement.write().unwrap();
+            *d = new_dict;
+            st.publish_placement_snapshot(&d);
+        }
+        st.epoch.store(epoch, Ordering::Relaxed);
+        st.next_blob_id.store(next_blob_id, Ordering::Relaxed);
+        st.next_local_chunk_seq
+            .store(next_chunk_seq.max(10_000), Ordering::Relaxed);
+        Ok(st)
     }
 
     #[inline]
@@ -1956,6 +2298,7 @@ impl MetaState {
                     bkt.unindex_blob(&old, &dict);
                 }
                 bkt.index_blob(&fk, &cb, &dict);
+                bkt.mark_dirty(&fk);
                 bkt.blobs.insert(fk, cb);
                 self.next_blob_id.fetch_max(blob_id + 1, Ordering::Relaxed);
                 self.epoch.fetch_max(ep, Ordering::Relaxed);
@@ -2002,6 +2345,7 @@ impl MetaState {
                     bkt.unindex_blob(&old, &dict);
                 }
                 bkt.index_blob(&fk, &cb, &dict);
+                bkt.mark_dirty(&fk);
                 bkt.blobs.insert(fk, cb);
                 self.next_blob_id.fetch_max(blob_id + 1, Ordering::Relaxed);
                 self.epoch.fetch_max(ep, Ordering::Relaxed);
@@ -2012,10 +2356,19 @@ impl MetaState {
                 let deleted_at_ms = dec.u64().unwrap_or(0);
                 let expire_at_ms = dec.u64().unwrap_or(0);
                 let bidx = fsm_bucket_idx(&fk);
+                let has_ssts = self.lsm.has_sstables();
                 {
                     let dict = self.placement.read().unwrap();
                     let mut bkt = self.buckets[bidx].write().unwrap();
-                    if let Some(mut old) = bkt.blobs.remove(&fk) {
+                    let removed = bkt.blobs.remove(&fk).or_else(|| {
+                        if has_ssts && !bkt.tombstones.contains(&fk) {
+                            self.lsm_get_blob(&fk)
+                        } else {
+                            None
+                        }
+                    });
+                    bkt.mark_deleted(&fk, has_ssts);
+                    if let Some(mut old) = removed {
                         bkt.unindex_blob(&old, &dict);
                         old.state = BlobState::Deleted;
                         old.last_epoch = ep;
@@ -2060,6 +2413,7 @@ impl MetaState {
                     entry.blob.version += 1;
                     entry.blob.last_epoch = ep;
                     bkt.index_blob(&fk, &entry.blob, &dict);
+                    bkt.mark_dirty(&fk);
                     bkt.blobs.insert(fk, entry.blob);
                 }
                 self.epoch.fetch_max(ep, Ordering::Relaxed);
@@ -2325,54 +2679,110 @@ impl MetaState {
                 }
             }
         }
-        let mut all_blobs = Vec::new();
-        for bkt in &self.buckets {
-            let guard = bkt.read().unwrap();
-            all_blobs.extend(guard.blobs.values().cloned());
-        }
-        enc.u32(all_blobs.len() as u32);
-        for b in &all_blobs {
-            enc.u64(b.blob_id);
-            enc.str(&b.bucket);
-            enc.str(&b.key);
-            enc.u8(b.state as u8);
-            enc.u64(b.owner_client_id);
-            enc.u64(b.size);
-            enc.u64(b.version);
-            enc.u64(b.chunk_size);
-            enc.str(&b.storage_profile);
-            enc.u32(b.chunks.len() as u32);
-            for cs in &b.chunks {
-                enc.u64(cs.chunk_id);
-                enc.u32(cs.placement_id);
-                enc.u32(cs.size);
+        // Zero-clone direct streaming encode (also merges cold SSTable entries if LSM has flushed!).
+        if !self.lsm.has_sstables() {
+            let mut blob_cnt = 0u32;
+            for bkt in &self.buckets {
+                blob_cnt += bkt.read().unwrap().blobs.len() as u32;
+            }
+            enc.u32(blob_cnt);
+            for bkt in &self.buckets {
+                let guard = bkt.read().unwrap();
+                for b in guard.blobs.values() {
+                    enc.u64(b.blob_id);
+                    enc.str(&b.bucket);
+                    enc.str(&b.key);
+                    enc.u8(b.state as u8);
+                    enc.u64(b.owner_client_id);
+                    enc.u64(b.size);
+                    enc.u64(b.version);
+                    enc.u64(b.chunk_size);
+                    enc.str(&b.storage_profile);
+                    enc.u32(b.chunks.len() as u32);
+                    for cs in &b.chunks {
+                        enc.u64(cs.chunk_id);
+                        enc.u32(cs.placement_id);
+                        enc.u32(cs.size);
+                    }
+                }
+            }
+        } else {
+            let mut merged: BTreeMap<String, Option<CompactBlob>> = BTreeMap::new();
+            let ep = self.epoch.load(Ordering::Relaxed);
+            if let Some(ref store) = self.backing_store {
+                if let Ok(sst_items) = self.lsm.scan_prefix(store, "", "", 0) {
+                    for (k, v) in sst_items {
+                        match v {
+                            LsmValue::Put(raw) => {
+                                if let Ok(cb) = Self::decode_compact_blob_entry(&raw, ep) {
+                                    merged.insert(k, Some(cb));
+                                }
+                            }
+                            LsmValue::Tombstone => {
+                                merged.insert(k, None);
+                            }
+                        }
+                    }
+                }
+            }
+            for bkt in &self.buckets {
+                let guard = bkt.read().unwrap();
+                for (k, b) in &guard.blobs {
+                    merged.insert(k.clone(), Some(b.clone()));
+                }
+                for tk in &guard.tombstones {
+                    merged.insert(tk.clone(), None);
+                }
+            }
+            let live_cnt = merged.values().filter(|v| v.is_some()).count() as u32;
+            enc.u32(live_cnt);
+            for opt_b in merged.values() {
+                if let Some(b) = opt_b {
+                    enc.u64(b.blob_id);
+                    enc.str(&b.bucket);
+                    enc.str(&b.key);
+                    enc.u8(b.state as u8);
+                    enc.u64(b.owner_client_id);
+                    enc.u64(b.size);
+                    enc.u64(b.version);
+                    enc.u64(b.chunk_size);
+                    enc.str(&b.storage_profile);
+                    enc.u32(b.chunks.len() as u32);
+                    for cs in &b.chunks {
+                        enc.u64(cs.chunk_id);
+                        enc.u32(cs.placement_id);
+                        enc.u32(cs.size);
+                    }
+                }
             }
         }
-        let mut all_trash = Vec::new();
+        let mut trash_cnt = 0u32;
+        for bkt in &self.buckets {
+            trash_cnt += bkt.read().unwrap().trash.len() as u32;
+        }
+        enc.u32(trash_cnt);
         for bkt in &self.buckets {
             let guard = bkt.read().unwrap();
-            all_trash.extend(guard.trash.values().cloned());
-        }
-        enc.u32(all_trash.len() as u32);
-        for tr in &all_trash {
-            enc.u64(tr.trash_id);
-            enc.u64(tr.deleted_at_ms);
-            enc.u64(tr.expire_at_ms);
-            let b = &tr.blob;
-            enc.u64(b.blob_id);
-            enc.str(&b.bucket);
-            enc.str(&b.key);
-            enc.u8(b.state as u8);
-            enc.u64(b.owner_client_id);
-            enc.u64(b.size);
-            enc.u64(b.version);
-            enc.u64(b.chunk_size);
-            enc.str(&b.storage_profile);
-            enc.u32(b.chunks.len() as u32);
-            for cs in &b.chunks {
-                enc.u64(cs.chunk_id);
-                enc.u32(cs.placement_id);
-                enc.u32(cs.size);
+            for tr in guard.trash.values() {
+                enc.u64(tr.trash_id);
+                enc.u64(tr.deleted_at_ms);
+                enc.u64(tr.expire_at_ms);
+                let b = &tr.blob;
+                enc.u64(b.blob_id);
+                enc.str(&b.bucket);
+                enc.str(&b.key);
+                enc.u8(b.state as u8);
+                enc.u64(b.owner_client_id);
+                enc.u64(b.size);
+                enc.u64(b.version);
+                enc.u64(b.chunk_size);
+                enc.str(&b.storage_profile);
+                enc.u32(b.chunks.len() as u32);
+                for cs in &b.chunks {
+                    enc.u64(cs.chunk_id);
+                    enc.u32(cs.placement_id);
+                    enc.u32(cs.size);
+                }
             }
         }
         enc.into_bytes()
@@ -2596,13 +3006,50 @@ impl MetaStateMachine {
             .fetch_add(deltas.len() as u64, Ordering::Relaxed);
     }
 
-    fn recover_from_store(store: &ChunkStore, shard_id: MetaShardId) -> MetaState {
+    /// Zero-2×-Memory LSM Checkpoint:
+    /// Flushes only dirty MemTable delta into a new L0 SSTable Chunk (O(1) 4 KiB buffer),
+    /// compacts L0 -> L1 when needed, and atomically writes a tiny few-KB Manifest to A/B slots!
+    fn persist_lsm_checkpoint(&self) {
+        if let Ok(Some((manifest_bytes, epoch))) = self.state.flush_and_encode_lsm_manifest() {
+            self.persist_checkpoint(&manifest_bytes, epoch);
+        }
+    }
+
+    fn recover_from_store(store: &Arc<ChunkStore>, shard_id: MetaShardId) -> MetaState {
         let base = META_CHUNK_BASE + (shard_id as u64) * 4;
         let (a, b, wal) = (base, base + 1, base + 2);
 
         let st = match load_ab_snapshot(store, a, b) {
-            Some((_, raw)) => MetaState::decode_all(&raw).unwrap_or_else(|_| MetaState::new()),
-            None => MetaState::new(),
+            Some((_, raw)) => {
+                let is_lsm = raw.len() >= 4
+                    && u32::from_le_bytes(raw[0..4].try_into().unwrap()) == LSM_MANIFEST_MAGIC;
+                if is_lsm {
+                    MetaState::decode_lsm_manifest(Arc::clone(store), shard_id, &raw)
+                        .unwrap_or_else(|_| MetaState::new_with_store(shard_id, Some(Arc::clone(store))))
+                } else {
+                    let legacy = MetaState::decode_all(&raw).unwrap_or_else(|_| MetaState::new());
+                    let st = MetaState::new_with_store(shard_id, Some(Arc::clone(store)));
+                    st.epoch.store(legacy.epoch.load(Ordering::Relaxed), Ordering::Relaxed);
+                    st.next_blob_id
+                        .store(legacy.next_blob_id.load(Ordering::Relaxed), Ordering::Relaxed);
+                    st.next_local_chunk_seq.store(
+                        legacy.next_local_chunk_seq.load(Ordering::Relaxed),
+                        Ordering::Relaxed,
+                    );
+                    {
+                        let d = legacy.placement.read().unwrap();
+                        *st.placement.write().unwrap() = d.clone();
+                        st.publish_placement_snapshot(&d);
+                    }
+                    for i in 0..NUM_FSM_SHARDS {
+                        let mut src = legacy.buckets[i].write().unwrap();
+                        let mut dst = st.buckets[i].write().unwrap();
+                        std::mem::swap(&mut *src, &mut *dst);
+                    }
+                    st
+                }
+            }
+            None => MetaState::new_with_store(shard_id, Some(Arc::clone(store))),
         };
 
         // Replay CRC32C-verified incremental Delta WAL records written after the last checkpoint.
@@ -2641,6 +3088,7 @@ impl RaftStateMachine for MetaStateMachine {
         if data.is_empty() {
             return Ok(());
         }
+        self.state.lsm.clear(self.backing_store.as_deref());
         let epoch = self.state.decode_into(data)?;
         self.persist_checkpoint(data, epoch);
         Ok(())
@@ -2912,7 +3360,9 @@ impl CachedPlacement {
         let all_alive: Vec<DiskInfo> = view
             .disks
             .iter()
-            .filter(|d| d.alive && d.free_bytes >= 64 * 1024)
+            .filter(|d| {
+                d.alive && d.free_bytes >= 64 * 1024 && d.role != crate::types::DiskRole::Meta
+            })
             .cloned()
             .collect();
         let non_meta: Vec<DiskInfo> = if !meta_disks.is_empty() {
@@ -3250,18 +3700,23 @@ impl MetaShardServer {
             });
         }
 
-        // Background Async Checkpoint Thread: compacts Delta WAL into A/B Checkpoint
-        // completely off the foreground write hot path!
+        // Background Async LSM Checkpoint Thread: streams dirty MemTable delta to immutable
+        // 4 KiB-paged L0 SSTable Chunks (O(1) RAM, ZERO 2× clone!), compacts L0 -> L1, and
+        // updates the tiny A/B LSM Manifest completely off the foreground write hot path!
         {
             let ck_sm = Arc::clone(&sm);
             let ck_stop = Arc::clone(&stop);
+            let flush_ops = std::env::var("XSTOR_META_FLUSH_OPS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(CHECKPOINT_INTERVAL);
             thread::spawn(move || {
                 while !ck_stop.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_secs(1));
-                    if ck_sm.wal_ops_since_ckpt.load(Ordering::Relaxed) >= CHECKPOINT_INTERVAL {
-                        let snap = ck_sm.state.encode_all();
-                        let epoch = ck_sm.state.epoch.load(Ordering::Relaxed);
-                        ck_sm.persist_checkpoint(&snap, epoch);
+                    let wal_ops = ck_sm.wal_ops_since_ckpt.load(Ordering::Relaxed);
+                    let mem_entries = ck_sm.state.active_memtable_entries();
+                    if wal_ops >= flush_ops || mem_entries > ck_sm.state.memtable_max_entries {
+                        ck_sm.persist_lsm_checkpoint();
                     }
                 }
             });
@@ -3326,6 +3781,7 @@ impl MetaShardServer {
             .iter()
             .filter(|d| {
                 d.alive
+                    && d.role != crate::types::DiskRole::Meta
                     && !exclude_nodes.contains(&d.node_id)
                     && d.free_bytes >= 64 * 1024
                     && (!has_profile_filter
@@ -4829,7 +5285,23 @@ impl MetaShardServer {
                         });
                         DispatchResult::Immediate(resp)
                     }
-                    None => DispatchResult::Immediate(Self::err("blob not found")),
+                    None => {
+                        let check_lsm =
+                            !bkt.tombstones.contains(fk) && self.sm.state.lsm.has_sstables();
+                        drop(bkt);
+                        if check_lsm {
+                            if let Some(b) = self.sm.state.lsm_get_blob(fk) {
+                                let resp = self.sm.state.with_placement_dict(|dict| {
+                                    let mut enc = Encoder::new();
+                                    enc.u8(OK);
+                                    dict.encode_compact_blob_direct(&mut enc, &b);
+                                    enc.into_bytes()
+                                });
+                                return DispatchResult::Immediate(resp);
+                            }
+                        }
+                        DispatchResult::Immediate(Self::err("blob not found"))
+                    }
                 }
             }
             x if x == MetaOp::ListPrefix as u8 => {
@@ -4838,31 +5310,79 @@ impl MetaShardServer {
                 };
                 let full_prefix = BlobMeta::full_key(&bucket, &prefix);
                 let lim = limit as usize;
-                let mut candidates: Vec<(String, usize)> = Vec::with_capacity(lim * 4);
-                for (bidx, bkt_lock) in self.sm.state.buckets.iter().enumerate() {
-                    let bkt = bkt_lock.read().unwrap();
-                    let mut count = 0usize;
-                    for k in bkt.blobs.range(full_prefix.clone()..).map(|(k, _)| k) {
-                        if !k.starts_with(&full_prefix) {
-                            break;
-                        }
-                        candidates.push((k.clone(), bidx));
-                        count += 1;
-                        if count >= lim {
-                            break;
+                let has_ssts = self.sm.state.lsm.has_sstables();
+                let dict = self.sm.state.placement.read().unwrap();
+                let mut matched = Vec::with_capacity(lim.min(256));
+                if !has_ssts {
+                    let mut candidates: Vec<(String, usize)> = Vec::with_capacity(lim * 4);
+                    for (bidx, bkt_lock) in self.sm.state.buckets.iter().enumerate() {
+                        let bkt = bkt_lock.read().unwrap();
+                        let mut count = 0usize;
+                        for k in bkt.blobs.range(full_prefix.clone()..).map(|(k, _)| k) {
+                            if !k.starts_with(&full_prefix) {
+                                break;
+                            }
+                            candidates.push((k.clone(), bidx));
+                            count += 1;
+                            if count >= lim {
+                                break;
+                            }
                         }
                     }
-                }
-                candidates.sort_by(|a, b| a.0.cmp(&b.0));
-                if candidates.len() > lim {
-                    candidates.truncate(lim);
-                }
-                let dict = self.sm.state.placement.read().unwrap();
-                let mut matched = Vec::with_capacity(candidates.len());
-                for (fk, bidx) in candidates {
-                    let bkt = self.sm.state.buckets[bidx].read().unwrap();
-                    if let Some(v) = bkt.blobs.get(&fk) {
-                        matched.push(dict.materialize_blob(v));
+                    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+                    if candidates.len() > lim {
+                        candidates.truncate(lim);
+                    }
+                    for (fk, bidx) in candidates {
+                        let bkt = self.sm.state.buckets[bidx].read().unwrap();
+                        if let Some(v) = bkt.blobs.get(&fk) {
+                            matched.push(dict.materialize_blob(v));
+                        }
+                    }
+                } else {
+                    // Merge active MemTable + tombstones with LSM SSTable range scan.
+                    let mut merged: BTreeMap<String, Option<CompactBlob>> = BTreeMap::new();
+                    if let Some(ref store) = self.sm.state.backing_store {
+                        let ep = self.sm.state.epoch.load(Ordering::Relaxed);
+                        if let Ok(sst_items) =
+                            self.sm.state.lsm.scan_prefix(store, &full_prefix, "", lim * 2)
+                        {
+                            for (k, v) in sst_items {
+                                match v {
+                                    LsmValue::Put(raw) => {
+                                        if let Ok(cb) = MetaState::decode_compact_blob_entry(&raw, ep)
+                                        {
+                                            merged.insert(k, Some(cb));
+                                        }
+                                    }
+                                    LsmValue::Tombstone => {
+                                        merged.insert(k, None);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for bkt_lock in &self.sm.state.buckets {
+                        let bkt = bkt_lock.read().unwrap();
+                        for (k, v) in bkt.blobs.range(full_prefix.clone()..) {
+                            if !k.starts_with(&full_prefix) {
+                                break;
+                            }
+                            merged.insert(k.clone(), Some(v.clone()));
+                        }
+                        for tk in &bkt.tombstones {
+                            if tk.starts_with(&full_prefix) {
+                                merged.insert(tk.clone(), None);
+                            }
+                        }
+                    }
+                    for (_, opt_b) in merged {
+                        if let Some(cb) = opt_b {
+                            matched.push(dict.materialize_blob(&cb));
+                            if matched.len() >= lim {
+                                break;
+                            }
+                        }
                     }
                 }
                 let mut enc = Encoder::new();
@@ -7246,7 +7766,7 @@ mod tests {
         drop(store);
 
         // Reopen ChunkStore and verify all 3 Delta WAL records recover cleanly!
-        let store2 = ChunkStore::open(cfg).unwrap();
+        let store2 = Arc::new(ChunkStore::open(cfg).unwrap());
         let recovered = MetaStateMachine::recover_from_store(&store2, 0);
         assert_eq!(recovered.total_blob_count(), 3);
         assert_eq!(
@@ -7568,5 +8088,147 @@ mod tests {
         assert_eq!(single_key_delta_bucket_idx(&d_purge), Some(bidx));
         st2.apply_delta(&d_purge).unwrap();
         assert_eq!(st2.buckets[bidx].read().unwrap().trash.len(), 0);
+    }
+
+    #[test]
+    fn test_meta_lsm_checkpoint_eviction_and_crash_recovery() {
+        let path = format!("/tmp/xstor_meta_lsm_ckpt_{}.img", std::process::id());
+        let _ = std::fs::remove_file(&path);
+        let cfg = EngineConfig {
+            device_path: path.clone(),
+            capacity_bytes: 32 * 1024 * 1024,
+            num_shards: 2,
+            direct_io: false,
+            enable_trim: false,
+            ..EngineConfig::default()
+        };
+        let store = Arc::new(ChunkStore::open(cfg.clone()).unwrap());
+        let mut st = MetaState::new_with_store(0, Some(Arc::clone(&store)));
+        // Cap active MemTable at 10 entries to force cold-entry eviction into NVMe SSTables!
+        st.memtable_max_entries = 10;
+        let sm = MetaStateMachine {
+            shard_id: 0,
+            start_key: "".into(),
+            end_key: "".into(),
+            peer_addrs: vec![],
+            root: RootClient::new("127.0.0.1:1"),
+            state: Arc::new(st),
+            backing_store: Some(Arc::clone(&store)),
+            wal_ops_since_ckpt: AtomicU64::new(0),
+            wal_lock: Mutex::new(()),
+        };
+
+        // Flush 4 batches of 25 blobs (100 total) -> triggers L0->L1 compaction + MemTable eviction!
+        for batch in 0..4u64 {
+            for j in 0..25u64 {
+                let i = batch * 25 + j;
+                let ep = i + 2;
+                let fk = format!("bkt/obj-{:04}", i);
+                let bidx = fsm_bucket_idx(&fk);
+                let (cid, pid) = sm.state.intern_replicas(&[ReplicaLoc {
+                    node_id: 1,
+                    data_addr: "127.0.0.1:19101".into(),
+                    disk_id: 0,
+                    chunk_id: 5000 + i,
+                    version: 1,
+                }]);
+                let cb = CompactBlob {
+                    blob_id: i + 1,
+                    last_epoch: ep,
+                    bucket: "bkt".into(),
+                    key: format!("obj-{:04}", i),
+                    state: BlobState::Committed,
+                    owner_client_id: 0,
+                    size: 4096 + i,
+                    version: 1,
+                    chunk_size: DEFAULT_CHUNK_SIZE,
+                    storage_profile: "raw-uring".into(),
+                    chunks: vec![CompactStripe {
+                        chunk_id: cid,
+                        placement_id: pid,
+                        size: (4096 + i) as u32,
+                    }],
+                };
+                let delta = {
+                    let dict = sm.state.placement.read().unwrap();
+                    let mut bkt = sm.state.buckets[bidx].write().unwrap();
+                    bkt.mark_dirty(&fk);
+                    bkt.blobs.insert(fk.clone(), cb.clone());
+                    sm.state.encode_delta_compact(ep, &cb, &dict)
+                };
+                sm.persist_delta(&delta);
+            }
+            sm.persist_lsm_checkpoint();
+        }
+
+        // Verify MemTable RAM stayed strictly bounded (<= 10) while L1 compaction ran!
+        assert!(
+            sm.state.active_memtable_entries() <= 10,
+            "memtable should be bounded <= 10, got {}",
+            sm.state.active_memtable_entries()
+        );
+        let (l0_n, l1_n, sst_entries, _) = sm.state.lsm.stats();
+        assert_eq!(l0_n, 0, "4 L0 flushes should compact into L1");
+        assert!(l1_n >= 1);
+        assert_eq!(sst_entries, 100);
+
+        // Verify an extra un-flushed Delta WAL write after the last LSM Manifest also survives crash!
+        let ep_tail = 500u64;
+        let fk_tail = "bkt/tail-wal".to_string();
+        let (cid, pid) = sm.state.intern_replicas(&[ReplicaLoc {
+            node_id: 1,
+            data_addr: "127.0.0.1:19101".into(),
+            disk_id: 0,
+            chunk_id: 9999,
+            version: 1,
+        }]);
+        let cb_tail = CompactBlob {
+            blob_id: 999,
+            last_epoch: ep_tail,
+            bucket: "bkt".into(),
+            key: "tail-wal".into(),
+            state: BlobState::Committed,
+            owner_client_id: 0,
+            size: 8192,
+            version: 1,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            storage_profile: "raw-uring".into(),
+            chunks: vec![CompactStripe {
+                chunk_id: cid,
+                placement_id: pid,
+                size: 8192,
+            }],
+        };
+        let delta_tail = {
+            let dict = sm.state.placement.read().unwrap();
+            sm.state.encode_delta_compact(ep_tail, &cb_tail, &dict)
+        };
+        sm.persist_delta(&delta_tail);
+
+        drop(sm);
+        drop(store);
+
+        // Crash recovery: reopen ChunkStore and recover via LSM Manifest + trailing Delta WAL!
+        let store2 = Arc::new(ChunkStore::open(cfg).unwrap());
+        let recovered = MetaStateMachine::recover_from_store(&store2, 0);
+        assert!(recovered.lsm.has_sstables());
+        // Cold SSTable key recovered without loading all 100 blobs into MemTable RAM:
+        let cold0 = recovered.lsm_get_blob("bkt/obj-0000").expect("obj-0000 in SST");
+        assert_eq!(cold0.size, 4096);
+        let cold99 = recovered.lsm_get_blob("bkt/obj-0099").expect("obj-0099 in SST");
+        assert_eq!(cold99.size, 4096 + 99);
+        // Trailing Delta WAL key recovered into active MemTable:
+        let tail_b = recovered.buckets[fsm_bucket_idx(&fk_tail)]
+            .read()
+            .unwrap()
+            .blobs
+            .get(&fk_tail)
+            .cloned()
+            .expect("tail-wal recovered from Delta WAL");
+        assert_eq!(tail_b.size, 8192);
+
+        drop(recovered);
+        drop(store2);
+        let _ = std::fs::remove_file(&path);
     }
 }

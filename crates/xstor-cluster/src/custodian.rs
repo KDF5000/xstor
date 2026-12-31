@@ -82,10 +82,16 @@ pub struct CustodianConfig {
     pub max_gc_iops: u64,
     /// Trigger automatic data Rebalance when `(max_used_ratio - min_used_ratio) >= threshold`.
     pub rebalance_skew_threshold: f64,
+    /// Maximum user data chunks drained off Meta-reserved disks per Custodian cycle (throttled!).
+    pub max_drain_per_cycle: usize,
 }
 
 impl Default for CustodianConfig {
     fn default() -> Self {
+        let max_drain_per_cycle = std::env::var("XSTOR_DRAIN_MAX_PER_CYCLE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(8);
         Self {
             root_addr: "127.0.0.1:9000".to_string(),
             scan_interval_ms: 500,
@@ -97,6 +103,7 @@ impl Default for CustodianConfig {
             max_repair_mb_s: 200,
             max_gc_iops: 200_000,
             rebalance_skew_threshold: 0.15,
+            max_drain_per_cycle,
         }
     }
 }
@@ -109,6 +116,7 @@ pub struct CustodianService {
     gc_count: Arc<AtomicU64>,
     recovered_open_count: Arc<AtomicU64>,
     rebalanced_count: Arc<AtomicU64>,
+    drained_count: Arc<AtomicU64>,
     repair_bw_limiter: Arc<TokenBucket>,
     gc_iops_limiter: Arc<TokenBucket>,
 }
@@ -128,6 +136,7 @@ impl CustodianService {
             gc_count: Arc::new(AtomicU64::new(0)),
             recovered_open_count: Arc::new(AtomicU64::new(0)),
             rebalanced_count: Arc::new(AtomicU64::new(0)),
+            drained_count: Arc::new(AtomicU64::new(0)),
             repair_bw_limiter: Arc::new(TokenBucket::new(repair_bps, repair_burst)),
             gc_iops_limiter: Arc::new(TokenBucket::new(gc_rate, gc_burst)),
         }
@@ -151,6 +160,10 @@ impl CustodianService {
 
     pub fn rebalanced_count(&self) -> u64 {
         self.rebalanced_count.load(Ordering::Relaxed)
+    }
+
+    pub fn drained_count(&self) -> u64 {
+        self.drained_count.load(Ordering::Relaxed)
     }
 
     /// Run the Custodian Active-Standby HA Coordinator + Worker loop until stopped.
@@ -297,6 +310,14 @@ impl CustodianService {
         // Phase 2: Async Rate-Limited Trash / Tombstone Garbage Collection (zero foreground CS I/O!)
         let _ = self.run_gc_cycle(&view, &shard_peers);
 
+        // Phase 2.5: Background Throttled Meta-Disk Drain (Fallback Isolation):
+        // If Root failed over a Meta-Shard onto a former `Data`/`Any` disk that still holds
+        // existing user data chunks (or a disk was marked `role=meta`), smoothly copy those chunks
+        // onto clean non-Meta disks, atomically swap metadata, and delete the old chunks!
+        if repaired.load(Ordering::Relaxed) == 0 {
+            let _ = self.run_meta_disk_drain_cycle(&view, &shard_peers);
+        }
+
         // Phase 3: Background Capacity Rebalance (runs only when zero urgent repairs are pending
         // and disk utilization skew across alive data disks exceeds `rebalance_skew_threshold`!).
         if repaired.load(Ordering::Relaxed) == 0 && dead_disks.is_empty() {
@@ -304,6 +325,125 @@ impl CustodianService {
         }
 
         Ok(repaired.load(Ordering::Relaxed))
+    }
+
+    /// Background Throttled Meta-Disk Drain:
+    /// Evicts legacy user data chunks off any alive disk currently hosting a Meta-Shard replica
+    /// or explicitly marked `DiskRole::Meta`, restoring 100% I/O isolation without stalling
+    /// Meta-Shard Raft failover.
+    fn run_meta_disk_drain_cycle(
+        &self,
+        view: &ClusterView,
+        shard_peers: &HashMap<MetaShardId, (String, Vec<String>)>,
+    ) -> usize {
+        if self.cfg.max_drain_per_cycle == 0 {
+            return 0;
+        }
+        let meta_disks: HashSet<(NodeId, u32)> = view
+            .meta_shards
+            .iter()
+            .flat_map(|ms| ms.placements.iter().map(|p| (p.node_id, p.disk_id)))
+            .collect();
+        let drain_disks: Vec<(NodeId, u32)> = view
+            .disks
+            .iter()
+            .filter(|d| {
+                d.alive
+                    && (d.role == crate::types::DiskRole::Meta
+                        || meta_disks.contains(&(d.node_id, d.disk_id)))
+            })
+            .map(|d| (d.node_id, d.disk_id))
+            .collect();
+        if drain_disks.is_empty() {
+            return 0;
+        }
+
+        let mut drained = 0usize;
+        let limit = self.cfg.max_drain_per_cycle;
+        for ms in &view.meta_shards {
+            if drained >= limit {
+                break;
+            }
+            let cli = MetaShardClient::with_peers(&ms.leader_addr, &ms.peer_addrs);
+            let Ok(tasks) = cli.scan_repair_tasks(&drain_disks) else {
+                continue;
+            };
+            for task in tasks.into_iter().take(limit - drained) {
+                // Allow migrating to another clean Data disk on the same node if needed
+                // (e.g. 3-node cluster where Node 1 Disk 0 became Meta while Node 1 Disk 1 is Data).
+                if let Ok(new_rep) = self.execute_drain_task(&task) {
+                    let mcli = match shard_peers.get(&task.meta_shard_id) {
+                        Some((l, p)) => MetaShardClient::with_peers(l, p),
+                        None => continue,
+                    };
+                    if mcli
+                        .apply_repair_done(
+                            &task.bucket,
+                            &task.key,
+                            task.chunk_index,
+                            task.bad_replica.node_id,
+                            task.bad_replica.disk_id,
+                            &new_rep,
+                        )
+                        .is_ok()
+                    {
+                        if let Ok(mut old_cli) = UtcpStorageClient::connect(
+                            &task.bad_replica.data_addr,
+                            UtcpConfig::default(),
+                        ) {
+                            let _ = old_cli
+                                .delete_chunk(task.bad_replica.disk_id, task.bad_replica.chunk_id);
+                        }
+                        println!(
+                            "[xstor-custodian] Drained user chunk {}/{}#chunk{} off Meta disk (node{},disk{}) -> (node{},disk{})",
+                            task.bucket,
+                            task.key,
+                            task.chunk_index,
+                            task.bad_replica.node_id,
+                            task.bad_replica.disk_id,
+                            new_rep.node_id,
+                            new_rep.disk_id
+                        );
+                        self.drained_count.fetch_add(1, Ordering::Relaxed);
+                        drained += 1;
+                    }
+                }
+            }
+        }
+        drained
+    }
+
+    fn execute_drain_task(&self, task: &RepairTask) -> Result<ReplicaLoc> {
+        // Only exclude nodes holding the OTHER healthy replicas so 3-replica node diversity is
+        // preserved while still allowing same-node disk-to-disk drain onto a clean Data disk!
+        let exclude_nodes: Vec<NodeId> = task.healthy_sources.iter().map(|r| r.node_id).collect();
+        let targets = self
+            .root
+            .alloc_replicas(1, &exclude_nodes, &task.storage_profile)?;
+        let mut target = targets[0].clone();
+        target.chunk_id = task.bad_replica.chunk_id;
+        target.version = task.bad_replica.version + 1;
+
+        // Try healthy sources first, and fall back to the live draining replica itself if needed.
+        let mut last_err = XstorError::Protocol("no readable source replicas for drain".into());
+        for src in task
+            .healthy_sources
+            .iter()
+            .chain(std::iter::once(&task.bad_replica))
+        {
+            match self.copy_chunk_between(src, &target) {
+                Ok(()) => return Ok(target),
+                Err(e) => {
+                    if let Ok(mut dst_cli) =
+                        UtcpStorageClient::connect(&target.data_addr, UtcpConfig::default())
+                    {
+                        let _ = dst_cli.delete_chunk(target.disk_id, target.chunk_id);
+                    }
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
     }
 
     /// Automatic Background Capacity Rebalance:
@@ -326,7 +466,12 @@ impl CustodianService {
         let mut alive_data: Vec<(&crate::types::DiskInfo, f64)> = view
             .disks
             .iter()
-            .filter(|d| d.alive && d.capacity_bytes > 0 && !meta_disks.contains(&(d.node_id, d.disk_id)))
+            .filter(|d| {
+                d.alive
+                    && d.capacity_bytes > 0
+                    && d.role != crate::types::DiskRole::Meta
+                    && !meta_disks.contains(&(d.node_id, d.disk_id))
+            })
             .map(|d| {
                 let used = d.capacity_bytes.saturating_sub(d.free_bytes) as f64;
                 (d, used / d.capacity_bytes as f64)

@@ -149,6 +149,7 @@ impl Encoder {
         self.u64(d.free_bytes);
         self.bool(d.alive);
         self.u64(d.last_heartbeat_ms);
+        self.u8(d.role as u8);
     }
 
     pub fn meta_route(&mut self, r: &MetaShardRoute) {
@@ -365,6 +366,7 @@ impl<'a> Decoder<'a> {
             free_bytes: self.u64()?,
             alive: self.bool()?,
             last_heartbeat_ms: self.u64()?,
+            role: crate::types::DiskRole::from_u8(self.u8()?),
         })
     }
 

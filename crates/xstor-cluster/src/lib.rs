@@ -1,6 +1,7 @@
 pub mod blob_client;
 pub mod custodian;
 pub mod meta;
+pub mod meta_lsm;
 pub mod raft;
 pub mod root;
 pub mod types;

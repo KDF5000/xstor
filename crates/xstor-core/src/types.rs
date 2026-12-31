@@ -175,22 +175,68 @@ impl DeploymentProfile {
     }
 }
 
+/// Explicit storage role of a physical NVMe disk inside an `xstor-server` node.
+///
+/// Production deployments isolate Meta/Root Raft WAL + LSM SSTables onto dedicated
+/// `Meta` disks (or NVMe Namespaces) so user data I/O never interferes with Raft latency,
+/// while still allowing Root to fall back to `Any`/`Data` disks on extreme failover
+/// (which `Custodian` then asynchronously drains).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum DiskRole {
+    /// Can serve both user data and Meta-Shard failover (default, backward compatible).
+    #[default]
+    Any = 0,
+    /// Dedicated exclusively to Root / Meta-Shard Raft WAL & LSM SSTables (never allocates user data).
+    Meta = 1,
+    /// Dedicated to user data chunks (only borrowed by Meta-Shard if no healthy Meta/Any disk exists, then drained).
+    Data = 2,
+}
+
+impl DiskRole {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Meta,
+            2 => Self::Data,
+            _ => Self::Any,
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "meta" | "metadata" => Some(Self::Meta),
+            "data" => Some(Self::Data),
+            "any" | "mixed" => Some(Self::Any),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Meta => "meta",
+            Self::Data => "data",
+        }
+    }
+}
+
 /// Per-disk specification for heterogeneous multi-disk management within one process.
 /// Example: Disk 0 = ext4 (`/data01`), Disk 1 = io_uring (`/data02`), Disk 2 = spdk (`/data03`).
 #[derive(Debug, Clone)]
 pub struct DiskSpec {
     pub disk_id: DiskId,
     pub profile: DeploymentProfile,
+    pub role: DiskRole,
     pub config: EngineConfig,
 }
 
 impl DiskSpec {
-    /// Parse CLI format `<profile>:<device_path>[:capacity_mb]` into a `DiskSpec`.
+    /// Parse CLI format `<profile>:<device_path>[:capacity_mb][:meta|data|any]` into a `DiskSpec`.
     /// Examples:
     ///   `ext4:/data01/xstor.img:3072`
-    ///   `iouring:/data02/xstor.img:3072`
-    ///   `spdk:/data03/xstor.img:3072`
-    ///   `spdk:trtype:PCIe traddr:0000:9b:00.0`
+    ///   `ext4:/data01/xstor.img:3072:meta`
+    ///   `iouring:/dev/nvme0n1:meta`
+    ///   `spdk:trtype:PCIe traddr:0000:9b:00.0:data`
     pub fn parse_cli(
         disk_id: DiskId,
         spec: &str,
@@ -199,15 +245,24 @@ impl DiskSpec {
         enable_polling: bool,
         verify_checksums: bool,
     ) -> Result<Self> {
-        let Some((prof_str, rest)) = spec.split_once(':') else {
+        let Some((prof_str, mut rest)) = spec.split_once(':') else {
             return Err(XstorError::InvalidArgument(format!(
-                "invalid --disk spec '{}', expected <profile>:<path>[:cap_mb]",
+                "invalid --disk spec '{}', expected <profile>:<path>[:cap_mb][:meta|data|any]",
                 spec
             )));
         };
         let profile = DeploymentProfile::from_str(prof_str).ok_or_else(|| {
             XstorError::InvalidArgument(format!("unknown disk profile '{}'", prof_str))
         })?;
+
+        // Strip optional trailing role suffix (`:meta`, `:data`, `:any`).
+        let mut role = DiskRole::Any;
+        if let Some((prefix, maybe_role)) = rest.rsplit_once(':') {
+            if let Some(parsed_role) = DiskRole::from_str_opt(maybe_role) {
+                role = parsed_role;
+                rest = prefix;
+            }
+        }
 
         // Handle SPDK transport IDs containing colons (`trtype:PCIe traddr:0000:9b:00.0`).
         let (device_path, cap_mb) = if rest.starts_with("trtype:") {
@@ -235,6 +290,7 @@ impl DiskSpec {
         Ok(Self {
             disk_id,
             profile,
+            role,
             config,
         })
     }

@@ -505,6 +505,10 @@ fn run_cluster_node(
     let hb_meta_profile = meta_profile.clone();
     let register_all = move |cli: &RootClient, n: &MultiDiskStore, r: &str, addr: &str| {
         for (did, prof, _path, st) in n.stats_per_disk() {
+            let role = n
+                .disk(did)
+                .map(|e| e.role)
+                .unwrap_or(xstor_core::DiskRole::Any);
             let _ = cli.register_disk(&DiskInfo {
                 node_id,
                 rack: r.to_string(),
@@ -515,6 +519,7 @@ fn run_cluster_node(
                 free_bytes: st.free_bytes,
                 alive: true,
                 last_heartbeat_ms: 0,
+                role,
             });
         }
     };

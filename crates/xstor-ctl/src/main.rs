@@ -995,7 +995,11 @@ fn cmd_soak_data(root_addr: &str, threads: usize, duration_secs: u64) {
     let targets: Vec<(u32, u32, String)> = view
         .disks
         .iter()
-        .filter(|d| d.alive && !meta_disks.contains(&(d.node_id, d.disk_id)))
+        .filter(|d| {
+            d.alive
+                && d.role != xstor_cluster::DiskRole::Meta
+                && !meta_disks.contains(&(d.node_id, d.disk_id))
+        })
         .map(|d| (d.node_id, d.disk_id, d.data_addr.clone()))
         .collect();
     if targets.is_empty() {
@@ -1166,7 +1170,8 @@ fn cmd_bench_disk(
                 && if filter_node > 0 {
                     d.node_id == filter_node && d.disk_id == filter_disk
                 } else {
-                    !meta_disks.contains(&(d.node_id, d.disk_id))
+                    d.role != xstor_cluster::DiskRole::Meta
+                        && !meta_disks.contains(&(d.node_id, d.disk_id))
                 }
         })
         .map(|d| (d.node_id, d.disk_id, d.profile.clone(), d.data_addr.clone()))

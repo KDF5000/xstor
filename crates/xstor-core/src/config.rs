@@ -33,6 +33,7 @@ impl Default for NodeConfig {
 struct RawDiskSection {
     id: Option<DiskId>,
     profile: Option<String>,
+    role: Option<String>,
     device: Option<String>,
     capacity_mb: Option<u64>,
     shards: Option<usize>,
@@ -121,6 +122,7 @@ impl NodeConfig {
                 match key {
                     "id" => d.id = Some(parse_num(val, line_no)?),
                     "profile" => d.profile = Some(unquote(val)),
+                    "role" => d.role = Some(unquote(val)),
                     "device" => d.device = Some(unquote(val)),
                     "capacity_mb" => d.capacity_mb = Some(parse_num(val, line_no)?),
                     "shards" => d.shards = Some(parse_num(val, line_no)?),
@@ -187,9 +189,17 @@ impl NodeConfig {
                 ..EngineConfig::default()
             };
 
+            let role = match rd.role {
+                Some(ref r) => crate::types::DiskRole::from_str_opt(r).ok_or_else(|| {
+                    XstorError::InvalidArgument(format!("disk {}: unknown role '{}'", disk_id, r))
+                })?,
+                None => crate::types::DiskRole::Any,
+            };
+
             cfg.disks.push(DiskSpec {
                 disk_id,
                 profile,
+                role,
                 config: engine_cfg,
             });
         }

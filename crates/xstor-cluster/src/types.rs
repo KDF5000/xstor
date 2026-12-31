@@ -1,3 +1,4 @@
+pub use xstor_core::DiskRole;
 use xstor_core::{ChunkId, ChunkVersion, DiskId};
 
 pub type NodeId = u32;
@@ -39,6 +40,8 @@ pub struct DiskInfo {
     pub free_bytes: u64,
     pub alive: bool,
     pub last_heartbeat_ms: u64,
+    /// Explicit disk role (`Meta` = reserved exclusively for Meta/Root Raft, `Data` = user data, `Any` = mixed).
+    pub role: DiskRole,
 }
 
 /// Exact physical placement of one Meta-Shard Raft replica scheduled by Root.

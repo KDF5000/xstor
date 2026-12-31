@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use xstor_core::{
-    ChunkId, ChunkMeta, ChunkVersion, DeploymentProfile, DiskId, DiskSpec, Result, XstorError,
+    ChunkId, ChunkMeta, ChunkVersion, DeploymentProfile, DiskId, DiskRole, DiskSpec, Result,
+    XstorError,
 };
 
 use crate::store::{ChunkStore, StoreStats};
@@ -10,6 +11,7 @@ use crate::store::{ChunkStore, StoreStats};
 pub struct DiskEntry {
     pub disk_id: DiskId,
     pub profile: DeploymentProfile,
+    pub role: DiskRole,
     pub device_path: String,
     pub store: Arc<ChunkStore>,
 }
@@ -56,6 +58,7 @@ impl MultiDiskStore {
             disks.push(DiskEntry {
                 disk_id: spec.disk_id,
                 profile: spec.profile,
+                role: spec.role,
                 device_path,
                 store,
             });
@@ -77,6 +80,7 @@ impl MultiDiskStore {
             disks: vec![DiskEntry {
                 disk_id,
                 profile,
+                role: DiskRole::Any,
                 device_path,
                 store,
             }],
