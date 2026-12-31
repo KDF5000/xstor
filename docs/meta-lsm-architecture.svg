@@ -1,0 +1,194 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 700" width="1200" height="700" role="img" aria-label="xstor Meta-Shard ChunkStore-Backed LSM-Tree Architecture">
+  <defs>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0d9488"/>
+    </marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#7c3aed"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#d97706"/>
+    </marker>
+    <filter id="shadow" x="-2%" y="-4%" width="104%" height="112%">
+      <feDropShadow dx="0" dy="1" stdDeviation="1.5" flood-color="#0f172a" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1200" height="700" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="36" y="36" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="19.5" font-weight="700" fill="#0f172a">xstor Meta-Shard — ChunkStore-Backed Lightweight LSM-Tree</text>
+  <text x="36" y="56" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#64748b">32-Way Sharded Hot MemTable · O(1)-RAM Streaming Flush · Bloom + Sparse Index + BlockCache · Streaming K-Way Compaction</text>
+
+  <!-- Legend -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#334155">
+    <line x1="806" y1="30" x2="832" y2="30" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+    <text x="839" y="34">Write / Flush</text>
+
+    <line x1="928" y1="30" x2="954" y2="30" stroke="#0d9488" stroke-width="2.2" marker-end="url(#arrow-teal)"/>
+    <text x="961" y="34">Read Path</text>
+
+    <line x1="1038" y1="30" x2="1064" y2="30" stroke="#7c3aed" stroke-width="2.2" marker-end="url(#arrow-purple)"/>
+    <text x="1071" y="34">Compaction / WAL</text>
+
+    <line x1="806" y1="50" x2="832" y2="50" stroke="#d97706" stroke-width="2" stroke-dasharray="4,3" marker-end="url(#arrow-amber)"/>
+    <text x="839" y="54">Cold Eviction / GC</text>
+  </g>
+
+  <line x1="36" y1="68" x2="1164" y2="68" stroke="#e2e8f0" stroke-width="1"/>
+
+  <!-- ====================================================================== -->
+  <!-- TIER 1: FOREGROUND IN-MEMORY HOT PATH (y = 82..276)                    -->
+  <!-- ====================================================================== -->
+  <rect x="36" y="82" width="1128" height="194" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="52" y="102" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.8" fill="#475569">TIER 1 — FOREGROUND IN-MEMORY HOT PATH (ZERO ROCKSDB FFI · 2.2M READ / 740K WRITE QPS)</text>
+
+  <!-- 1A: Write Pipeline (x=52..382, w=330) -->
+  <rect x="52" y="114" width="330" height="148" rx="8" fill="#ffffff" stroke="#60a5fa" stroke-width="1.3" filter="url(#shadow)"/>
+  <rect x="52" y="114" width="330" height="26" rx="8" fill="#dbeafe"/>
+  <rect x="52" y="132" width="330" height="8" fill="#dbeafe"/>
+  <text x="217" y="132" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#1e3a8a">Write Path (Create / Commit / Rename / Del)</text>
+  <text x="217" y="159" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0f172a">1. AIMD Group-Commit + 3-Replica Raft (uTCP)</text>
+  <text x="217" y="179" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">2. 1× NVMe FUA Delta WAL (~75B/op)</text>
+  <text x="217" y="199" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">3. Commit-Before-Apply (Per-Key Latch)</text>
+  <text x="217" y="219" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">4. 32-Way Parallel FSM Direct Apply</text>
+  <rect x="76" y="232" width="282" height="20" rx="5" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="217" y="246" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#1d4ed8">Target Group-Commit 800µs · Zero Full Rewrite</text>
+
+  <!-- 1B: 32-Way Active MemTable (x=428..788, w=360) -->
+  <rect x="428" y="114" width="360" height="148" rx="8" fill="#ffffff" stroke="#14b8a6" stroke-width="1.4" filter="url(#shadow)"/>
+  <rect x="428" y="114" width="360" height="26" rx="8" fill="#ccfbf1"/>
+  <rect x="428" y="132" width="360" height="8" fill="#ccfbf1"/>
+  <text x="608" y="132" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#115e59">32-Way Sharded Active MemTable (FsmBucket[0..32])</text>
+  <text x="608" y="159" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0f172a">blobs: BTreeMap&lt;String, CompactBlob&gt;</text>
+  <text x="608" y="179" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">dirty_keys: HashSet&lt;String&gt; (Incremental Delta Only)</text>
+  <text x="608" y="199" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">tombstones: HashSet&lt;String&gt; (Masks Older SSTs)</text>
+  <text x="608" y="219" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">Bounded Cap: XSTOR_META_MEMTABLE_MAX_ENTRIES</text>
+  <rect x="452" y="232" width="312" height="20" rx="5" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+  <text x="608" y="246" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#0f766e">Cold Clean Entries Evicted to NVMe SSTables (No OOM)</text>
+
+  <!-- 1C: Tiered Read Path (x=834..1148, w=314) -->
+  <rect x="834" y="114" width="314" height="148" rx="8" fill="#ffffff" stroke="#0d9488" stroke-width="1.3" filter="url(#shadow)"/>
+  <rect x="834" y="114" width="314" height="26" rx="8" fill="#ccfbf1"/>
+  <rect x="834" y="132" width="314" height="8" fill="#ccfbf1"/>
+  <text x="991" y="132" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#115e59">Read Path (GetBlob / ListPrefix)</text>
+  <text x="991" y="159" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0f172a">1. Active MemTable Hit → 0.01µs RAM</text>
+  <text x="991" y="179" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">2. Tombstone Check → Fast NotFound</text>
+  <text x="991" y="199" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">3. Cold SST: Bloom (10b/key) → Sparse Index</text>
+  <text x="991" y="219" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">4. 16-Way Sharded BlockCache (64 MiB)</text>
+  <rect x="854" y="232" width="274" height="20" rx="5" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+  <text x="991" y="246" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#0f766e">ListPrefix: K-Way Merge (MemTable + L0 + L1)</text>
+
+  <!-- Horizontal arrows inside Tier 1 -->
+  <line x1="382" y1="188" x2="424" y2="188" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+  <line x1="788" y1="188" x2="830" y2="188" stroke="#0d9488" stroke-width="2.2" marker-end="url(#arrow-teal)"/>
+
+  <!-- ====================================================================== -->
+  <!-- TIER 2: BACKGROUND FLUSH, COMPACTION & MANIFEST (y = 316..466)         -->
+  <!-- ====================================================================== -->
+  <rect x="36" y="316" width="1128" height="150" rx="10" fill="#f5f3ff" stroke="#a78bfa" stroke-width="1.2"/>
+  <text x="52" y="336" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.8" fill="#5b21b6">TIER 2 — BACKGROUND O(1)-RAM LSM PIPELINE (OFF THE FOREGROUND HOT PATH)</text>
+
+  <!-- 2A: Streaming L0 Flush -->
+  <rect x="52" y="348" width="330" height="104" rx="8" fill="#ffffff" stroke="#8b5cf6" stroke-width="1.2" filter="url(#shadow)"/>
+  <text x="217" y="370" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Streaming L0 Flush (SstBuilder)</text>
+  <text x="217" y="391" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">Drains ONLY dirty_keys (Zero 2× Full Clone)</text>
+  <text x="217" y="409" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">Single Reusable 4 KiB Block Buffer + CRC32C</text>
+  <text x="217" y="427" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">Builds Bloom + Sparse Index + 44B Footer (1× FUA)</text>
+
+  <!-- 2B: Streaming K-Way Compaction -->
+  <rect x="428" y="348" width="360" height="104" rx="8" fill="#ffffff" stroke="#8b5cf6" stroke-width="1.2" filter="url(#shadow)"/>
+  <text x="608" y="370" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Streaming K-Way Compaction (L0 → L1)</text>
+  <text x="608" y="391" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">Triggers at L0 &gt;= 4 · BinaryHeap over SstCursors</text>
+  <text x="608" y="409" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">O(K × 4 KiB) RAM · Drops Old Versions &amp; Tombstones</text>
+  <text x="608" y="427" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">Emits Disjoint 16 MiB L1 SSTs · Deletes Obsolete Chunks</text>
+
+  <!-- 2C: Atomic A/B Manifest -->
+  <rect x="834" y="348" width="314" height="104" rx="8" fill="#ffffff" stroke="#8b5cf6" stroke-width="1.2" filter="url(#shadow)"/>
+  <text x="991" y="370" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Atomic A/B LSM Manifest (XLSM)</text>
+  <text x="991" y="391" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">Tiny &lt; 4 KiB Checkpoint (Epoch + Dict + Trash + SSTs)</text>
+  <text x="991" y="409" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">Truncates Delta WAL After Atomic A/B Swap</text>
+  <text x="991" y="427" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">O(SST_count) Fast Recovery (Opens Footers Only)</text>
+
+  <!-- Horizontal arrows inside Tier 2 -->
+  <line x1="382" y1="400" x2="424" y2="400" stroke="#7c3aed" stroke-width="2.2" marker-end="url(#arrow-purple)"/>
+  <line x1="788" y1="400" x2="830" y2="400" stroke="#7c3aed" stroke-width="2.2" marker-end="url(#arrow-purple)"/>
+
+  <!-- ====================================================================== -->
+  <!-- TIER 3: NATIVE ChunkStore ON-DISK LAYOUT (y = 508..676)                -->
+  <!-- ====================================================================== -->
+  <rect x="36" y="508" width="1128" height="168" rx="10" fill="#0f172a"/>
+  <text x="52" y="530" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.8" fill="#94a3b8">TIER 3 — NATIVE ChunkStore ON-DISK LAYOUT (DEDICATED HOMOGENEOUS META NVMe DISK · 1× FUA)</text>
+
+  <!-- Chunk 1: Delta WAL -->
+  <rect x="52" y="544" width="256" height="114" rx="8" fill="#1e293b" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="180" y="566" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#93c5fd">Delta WAL Chunk</text>
+  <text x="180" y="586" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cbd5e1">ChunkId: META_BASE + 2</text>
+  <text x="180" y="605" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#94a3b8">[magic | len | crc32c | delta]</text>
+  <text x="180" y="624" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#94a3b8">1× NVMe FUA Append-Only</text>
+  <text x="180" y="643" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#60a5fa">Reset After Manifest Commit</text>
+
+  <!-- Chunk 2: L0 SSTables -->
+  <rect x="332" y="544" width="256" height="114" rx="8" fill="#1e293b" stroke="#a78bfa" stroke-width="1.2"/>
+  <text x="460" y="566" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#ddd6fe">L0 SSTable Chunks</text>
+  <text x="460" y="586" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cbd5e1">ChunkId: 0xFFFE... | sst_id</text>
+  <text x="460" y="605" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#94a3b8">[4KiB Data Blocks + CRC32C]</text>
+  <text x="460" y="624" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#94a3b8">[Sparse Index | Bloom | 44B Footer]</text>
+  <text x="460" y="643" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#c4b5fd">Immutable · Sealed with 1× FUA</text>
+
+  <!-- Chunk 3: L1 SSTables -->
+  <rect x="612" y="544" width="256" height="114" rx="8" fill="#1e293b" stroke="#2dd4bf" stroke-width="1.2"/>
+  <text x="740" y="566" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#99f6e4">L1 Sorted SSTable Chunks</text>
+  <text x="740" y="586" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cbd5e1">Disjoint [min_key, max_key]</text>
+  <text x="740" y="605" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#94a3b8">Target 16 MiB per SSTable Chunk</text>
+  <text x="740" y="624" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#94a3b8">Zero Duplicates · Zero Tombstones</text>
+  <text x="740" y="643" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#5eead4">Binary-Searched by Key Range</text>
+
+  <!-- Chunk 4: A/B Manifest -->
+  <rect x="892" y="544" width="256" height="114" rx="8" fill="#1e293b" stroke="#f59e0b" stroke-width="1.2"/>
+  <text x="1020" y="566" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#fde68a">A/B Manifest Chunks</text>
+  <text x="1020" y="586" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#cbd5e1">ChunkId: META_BASE + 0 / 1</text>
+  <text x="1020" y="605" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#94a3b8">Double-Buffered Atomic Commit</text>
+  <text x="1020" y="624" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#94a3b8">Active L0/L1 SstMeta + Dict + Trash</text>
+  <text x="1020" y="643" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#fbbf24">Crash-Safe Single Source of Truth</text>
+
+  <!-- ====================================================================== -->
+  <!-- CLEAN VERTICAL CONNECTORS BETWEEN TIERS (ZERO CROSSINGS)               -->
+  <!-- ====================================================================== -->
+  <!-- Write Path -> Delta WAL (far left clean corridor x=180? Wait: goes through Tier 2 left? Better: connect Tier 1 -> Tier 2 cleanly!) -->
+  <!-- 1. MemTable -> Streaming L0 Flush -->
+  <path d="M 520 262 L 520 292 L 217 292 L 217 344" fill="none" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  <rect x="296" y="282" width="150" height="19" rx="9.5" fill="#ffffff" stroke="#93c5fd" stroke-width="1"/>
+  <text x="371" y="295" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#1d4ed8">Drain dirty_keys Only</text>
+
+  <!-- 2. Cold Eviction badge from MemTable -->
+  <line x1="608" y1="276" x2="608" y2="312" stroke="#d97706" stroke-width="2" stroke-dasharray="4,3" marker-end="url(#arrow-amber)"/>
+  <rect x="530" y="284" width="156" height="19" rx="9.5" fill="#ffffff" stroke="#fde68a" stroke-width="1"/>
+  <text x="608" y="297" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#b45309">Evict Cold &gt; Max Entries</text>
+
+  <!-- 3. Cold Read Path -> SSTables / BlockCache -->
+  <line x1="991" y1="276" x2="991" y2="312" stroke="#0d9488" stroke-width="2" marker-start="url(#arrow-teal)" marker-end="url(#arrow-teal)"/>
+  <rect x="910" y="284" width="162" height="19" rx="9.5" fill="#ffffff" stroke="#99f6e4" stroke-width="1"/>
+  <text x="991" y="297" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#0f766e">4 KiB BlockCache / Read</text>
+
+  <!-- 4. Tier 2 -> Tier 3 (4 clean vertical drops into the 4 ChunkStore columns!) -->
+  <line x1="180" y1="452" x2="180" y2="540" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  <rect x="116" y="476" width="128" height="18" rx="9" fill="#ffffff" stroke="#93c5fd" stroke-width="1"/>
+  <text x="180" y="489" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#1d4ed8">1× FUA WAL / Flush</text>
+
+  <line x1="460" y1="452" x2="460" y2="540" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrow-purple)"/>
+  <rect x="394" y="476" width="132" height="18" rx="9" fill="#ffffff" stroke="#ddd6fe" stroke-width="1"/>
+  <text x="460" y="489" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#6d28d9">Append L0 SSTable</text>
+
+  <line x1="740" y1="452" x2="740" y2="540" stroke="#0d9488" stroke-width="2" marker-end="url(#arrow-teal)"/>
+  <rect x="664" y="476" width="152" height="18" rx="9" fill="#ffffff" stroke="#99f6e4" stroke-width="1"/>
+  <text x="740" y="489" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#0f766e">Compact L1 / Delete Old</text>
+
+  <line x1="1020" y1="452" x2="1020" y2="540" stroke="#d97706" stroke-width="2" marker-end="url(#arrow-amber)"/>
+  <rect x="944" y="476" width="152" height="18" rx="9" fill="#ffffff" stroke="#fde68a" stroke-width="1"/>
+  <text x="1020" y="489" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#b45309">Atomic A/B Manifest</text>
+</svg>

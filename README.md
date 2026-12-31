@@ -10,6 +10,12 @@
   <img src="docs/architecture.svg" alt="xstor System Architecture" width="100%" />
 </p>
 
+### Meta-Shard ChunkStore-Backed LSM-Tree Architecture
+
+<p align="center">
+  <img src="docs/meta-lsm-architecture.svg" alt="xstor Meta-Shard LSM-Tree Architecture" width="100%" />
+</p>
+
 ---
 
 ## Key Capabilities

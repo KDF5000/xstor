@@ -1240,13 +1240,17 @@ impl FsmBucket {
         if !self.tombstones.is_empty() {
             self.tombstones.remove(full_key);
         }
-        self.dirty_keys.insert(full_key.to_string());
+        if !self.dirty_keys.contains(full_key) {
+            self.dirty_keys.insert(full_key.to_string());
+        }
     }
 
     #[inline]
     fn mark_deleted(&mut self, full_key: &str, has_ssts: bool) {
-        self.dirty_keys.insert(full_key.to_string());
-        if has_ssts {
+        if !self.dirty_keys.contains(full_key) {
+            self.dirty_keys.insert(full_key.to_string());
+        }
+        if has_ssts && !self.tombstones.contains(full_key) {
             self.tombstones.insert(full_key.to_string());
         }
     }
@@ -1300,6 +1304,9 @@ struct MetaState {
     reported_bad: RwLock<HashSet<(String, u32, NodeId, DiskId)>>,
     /// Purpose-built ChunkStore-backed LSM-Tree (SSTables + Bloom + Sparse Index + BlockCache).
     lsm: Arc<MetaLsmEngine>,
+    /// True once any cold entry has been evicted from Active MemTable (or recovered from SSTables).
+    /// When false, 100% of live keys reside in RAM so `GetBlob` & `ListPrefix` skip SSTable I/O!
+    has_cold_sst_entries: AtomicBool,
     /// Optional local `ChunkStore` backing SSTable reads/flushes/compactions.
     backing_store: Option<Arc<ChunkStore>>,
     /// Maximum active in-RAM MemTable entries before cold entries are evicted to NVMe SSTables.
@@ -1330,6 +1337,7 @@ impl MetaState {
             idemp: IdempotencyTable::new(),
             reported_bad: RwLock::new(HashSet::new()),
             lsm: Arc::new(MetaLsmEngine::new(shard_id)),
+            has_cold_sst_entries: AtomicBool::new(false),
             backing_store,
             memtable_max_entries,
         }
@@ -1466,6 +1474,7 @@ impl MetaState {
                     .collect();
                 for k in evict_keys {
                     if bkt.blobs.remove(&k).is_some() {
+                        self.has_cold_sst_entries.store(true, Ordering::Release);
                         to_evict = to_evict.saturating_sub(1);
                     }
                 }
@@ -1571,6 +1580,9 @@ impl MetaState {
 
         let st = Self::new_with_store(shard_id, Some(Arc::clone(&store)));
         st.lsm.load_manifest(&store, &mut dec)?;
+        if st.lsm.has_sstables() {
+            st.has_cold_sst_entries.store(true, Ordering::Release);
+        }
 
         if let Ok(n_trash) = dec.u32() {
             for _ in 0..(n_trash as usize) {
@@ -5205,8 +5217,8 @@ impl MetaShardServer {
                         DispatchResult::Immediate(resp)
                     }
                     None => {
-                        let check_lsm =
-                            !bkt.tombstones.contains(fk) && self.sm.state.lsm.has_sstables();
+                        let check_lsm = !bkt.tombstones.contains(fk)
+                            && self.sm.state.has_cold_sst_entries.load(Ordering::Acquire);
                         drop(bkt);
                         if check_lsm {
                             if let Some(b) = self.sm.state.lsm_get_blob(fk) {
@@ -5229,10 +5241,10 @@ impl MetaShardServer {
                 };
                 let full_prefix = BlobMeta::full_key(&bucket, &prefix);
                 let lim = limit as usize;
-                let has_ssts = self.sm.state.lsm.has_sstables();
+                let has_cold = self.sm.state.has_cold_sst_entries.load(Ordering::Acquire);
                 let dict = self.sm.state.placement.read().unwrap();
                 let mut matched = Vec::with_capacity(lim.min(256));
-                if !has_ssts {
+                if !has_cold {
                     let mut candidates: Vec<(String, usize)> = Vec::with_capacity(lim * 4);
                     for (bidx, bkt_lock) in self.sm.state.buckets.iter().enumerate() {
                         let bkt = bkt_lock.read().unwrap();
