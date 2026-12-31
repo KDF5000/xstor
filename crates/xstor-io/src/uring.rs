@@ -339,14 +339,95 @@ impl Drop for UringShard {
     }
 }
 
+static NEXT_URING_DEV_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct TlRing {
+    ring: IoUring,
+    fixed_fd: bool,
+}
+
+impl TlRing {
+    fn new(fd: i32) -> Option<Self> {
+        let ring = IoUring::new(16).ok()?;
+        let fixed_fd = ring.submitter().register_files(&[fd]).is_ok();
+        Some(Self { ring, fixed_fd })
+    }
+
+    #[inline]
+    fn submit_one(&mut self, fd: i32, op: &IoBatchOp) -> Result<i32> {
+        const RWF_DSYNC: i32 = 0x0000_0002;
+        let sqe = if self.fixed_fd {
+            match op.kind {
+                IoOpKind::Read => opcode::Read::new(types::Fixed(0), op.buf_ptr, op.len as u32)
+                    .offset(op.offset as _)
+                    .build()
+                    .user_data(1),
+                IoOpKind::Write => opcode::Write::new(types::Fixed(0), op.buf_ptr, op.len as u32)
+                    .offset(op.offset as _)
+                    .build()
+                    .user_data(1),
+                IoOpKind::WriteSync => {
+                    opcode::Write::new(types::Fixed(0), op.buf_ptr, op.len as u32)
+                        .offset(op.offset as _)
+                        .rw_flags(RWF_DSYNC)
+                        .build()
+                        .user_data(1)
+                }
+            }
+        } else {
+            match op.kind {
+                IoOpKind::Read => opcode::Read::new(types::Fd(fd), op.buf_ptr, op.len as u32)
+                    .offset(op.offset as _)
+                    .build()
+                    .user_data(1),
+                IoOpKind::Write => opcode::Write::new(types::Fd(fd), op.buf_ptr, op.len as u32)
+                    .offset(op.offset as _)
+                    .build()
+                    .user_data(1),
+                IoOpKind::WriteSync => opcode::Write::new(types::Fd(fd), op.buf_ptr, op.len as u32)
+                    .offset(op.offset as _)
+                    .rw_flags(RWF_DSYNC)
+                    .build()
+                    .user_data(1),
+            }
+        };
+        unsafe {
+            self.ring.submission().push(&sqe).map_err(|_| {
+                XstorError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "tl io_uring SQ full",
+                ))
+            })?;
+        }
+        self.ring.submit_and_wait(1)?;
+        let cqe = self.ring.completion().next().ok_or_else(|| {
+            XstorError::Io(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "tl io_uring missing CQE",
+            ))
+        })?;
+        Ok(cqe.result())
+    }
+}
+
+thread_local! {
+    /// Per-thread lock-free `io_uring` ring cache keyed by `IoUringBackend::dev_id`:
+    /// eliminates the 4-shard Mutex bottleneck so N concurrent uTCP workers drive
+    /// full NVMe hardware Queue Depth = N (e.g., QD=32..128) with zero lock contention!
+    static TL_URING_CACHE: std::cell::RefCell<std::collections::HashMap<u64, Option<TlRing>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 /// Path A: High-performance multi-ring Linux `io_uring` NVMe backend.
 ///
 /// Features:
 /// - Works directly on raw NVMe block devices (`/dev/nvmeXn1`) OR preallocated files
-/// - Per-shard private `fd` + `IoUring` ring (`types::Fixed(0)`)
+/// - Thread-local lock-free `IoUring` rings for full NVMe Queue Depth under high thread concurrency
+/// - Per-shard private `fd` + `IoUring` ring (`types::Fixed(0)`) for batched/pipelined I/O
 /// - Registered fixed DMA buffers (`ReadFixed`/`WriteFixed`) for small I/O
 /// - Continuous sliding-window pipeline (`submit_pipelined_shard`)
 pub struct IoUringBackend {
+    dev_id: u64,
     fd: i32,
     capacity: u64,
     is_direct: bool,
@@ -380,6 +461,7 @@ impl IoUringBackend {
         }
 
         Ok(Self {
+            dev_id: NEXT_URING_DEV_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             fd,
             capacity,
             is_direct,
@@ -391,6 +473,22 @@ impl IoUringBackend {
     #[inline]
     fn ring_for(&self, shard_id: usize) -> &Mutex<UringShard> {
         &self.shards[shard_id % self.shards.len()]
+    }
+
+    /// Submit a single IO on the calling thread's lock-free `io_uring` ring (full NVMe QD, 0 locks).
+    /// Returns `None` if this thread could not allocate a private ring (falls back to sharded mutex).
+    #[inline]
+    fn submit_one_tl(&self, op: &IoBatchOp) -> Option<Result<i32>> {
+        TL_URING_CACHE.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if map.len() > 64 && !map.contains_key(&self.dev_id) {
+                map.clear();
+            }
+            let entry = map
+                .entry(self.dev_id)
+                .or_insert_with(|| TlRing::new(self.fd));
+            entry.as_mut().map(|tl| tl.submit_one(self.fd, op))
+        })
     }
 }
 
@@ -426,11 +524,15 @@ impl BlockDevice for IoUringBackend {
             buf_ptr: buf.as_mut_ptr(),
             len: buf.len(),
         };
-        let cpls = self.submit_batch_shard(shard_id, &[op])?;
-        if cpls[0].result < 0 {
-            return Err(std::io::Error::from_raw_os_error(-cpls[0].result).into());
+        let rc = if let Some(res) = self.submit_one_tl(&op) {
+            res?
+        } else {
+            self.submit_batch_shard(shard_id, &[op])?[0].result
+        };
+        if rc < 0 {
+            return Err(std::io::Error::from_raw_os_error(-rc).into());
         }
-        Ok(cpls[0].result as usize)
+        Ok(rc as usize)
     }
 
     fn write_at_shard(&self, shard_id: usize, offset: u64, buf: &[u8]) -> Result<usize> {
@@ -443,11 +545,15 @@ impl BlockDevice for IoUringBackend {
             buf_ptr: buf.as_ptr() as *mut u8,
             len: buf.len(),
         };
-        let cpls = self.submit_batch_shard(shard_id, &[op])?;
-        if cpls[0].result < 0 {
-            return Err(std::io::Error::from_raw_os_error(-cpls[0].result).into());
+        let rc = if let Some(res) = self.submit_one_tl(&op) {
+            res?
+        } else {
+            self.submit_batch_shard(shard_id, &[op])?[0].result
+        };
+        if rc < 0 {
+            return Err(std::io::Error::from_raw_os_error(-rc).into());
         }
-        Ok(cpls[0].result as usize)
+        Ok(rc as usize)
     }
 
     fn submit_batch_shard(&self, shard_id: usize, ops: &[IoBatchOp]) -> Result<Vec<IoCompletion>> {
@@ -474,8 +580,11 @@ impl BlockDevice for IoUringBackend {
             buf_ptr: buf.as_ptr() as *mut u8,
             len: buf.len(),
         };
-        let cpls = self.submit_batch_shard(shard_id, &[op])?;
-        let rc = cpls[0].result;
+        let rc = if let Some(res) = self.submit_one_tl(&op) {
+            res?
+        } else {
+            self.submit_batch_shard(shard_id, &[op])?[0].result
+        };
         if rc >= 0 {
             return Ok(rc as usize);
         }

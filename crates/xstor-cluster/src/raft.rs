@@ -146,7 +146,6 @@ struct SharedStatus {
     peers: Vec<String>,
     id_to_addr: HashMap<u64, String>,
     addr_to_id: HashMap<String, u64>,
-    next_peer_id: u64,
 }
 
 type ProposalWaiter = Arc<(Mutex<Option<Result<()>>>, Condvar)>;
@@ -218,6 +217,18 @@ impl PeerTransport {
         if let Err(TrySendError::Full(_)) = tx.try_send(frame) {}
     }
 
+    fn raft_utcp_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            if let Ok(v) = std::env::var("XSTOR_RAFT_TRANSPORT") {
+                return v.eq_ignore_ascii_case("utcp") || v.eq_ignore_ascii_case("mlx5");
+            }
+            std::env::var("XSTOR_UTCP_TRANSPORT")
+                .map(|v| v.eq_ignore_ascii_case("mlx5") || v.eq_ignore_ascii_case("utcp"))
+                .unwrap_or(false)
+        })
+    }
+
     fn send_pipelined_batch(s: &mut TcpStream, wire_buf: &[u8], count: usize) -> bool {
         if s.write_all(wire_buf).is_err() {
             return false;
@@ -230,33 +241,47 @@ impl PeerTransport {
         true
     }
 
+    fn send_utcp_batch(s: &mut xstor_utcp::UtcpStream, frames: &[Vec<u8>]) -> bool {
+        for f in frames {
+            if s.send_frame_pipelined(f).is_err() {
+                return false;
+            }
+        }
+        for _ in 0..frames.len() {
+            if s.recv_frame().is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
     fn peer_sender_loop(
         peer_id: u64,
         rx: Receiver<Vec<u8>>,
         status: Arc<RwLock<SharedStatus>>,
         stop: Arc<AtomicBool>,
     ) {
-        let mut stream_opt: Option<(String, TcpStream)> = None;
+        enum PeerConn {
+            Tcp(TcpStream),
+            Utcp(xstor_utcp::UtcpStream),
+        }
+
+        let use_utcp = Self::raft_utcp_enabled();
+        let mut conn_opt: Option<(String, PeerConn)> = None;
         let mut wire_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+        let mut batch_frames: Vec<Vec<u8>> = Vec::with_capacity(32);
         while !stop.load(Ordering::Relaxed) {
             let first = match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(f) => f,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
-            // Pipelined batch drain: coalesce up to 32 queued Raft messages into ONE TCP write_all
-            // syscall, eliminating per-message RTT bubbles under high max_inflight_msgs!
-            wire_buf.clear();
-            wire_buf.extend_from_slice(&(first.len() as u32).to_le_bytes());
-            wire_buf.extend_from_slice(&first);
-            let mut count = 1usize;
-            while count < 32 {
+            // Pipelined batch drain: coalesce up to 32 queued Raft messages.
+            batch_frames.clear();
+            batch_frames.push(first);
+            while batch_frames.len() < 32 {
                 match rx.try_recv() {
-                    Ok(f) => {
-                        wire_buf.extend_from_slice(&(f.len() as u32).to_le_bytes());
-                        wire_buf.extend_from_slice(&f);
-                        count += 1;
-                    }
+                    Ok(f) => batch_frames.push(f),
                     Err(_) => break,
                 }
             }
@@ -270,14 +295,46 @@ impl PeerTransport {
             };
 
             let mut sent = false;
-            if let Some((ref cur_addr, ref mut s)) = stream_opt {
-                if cur_addr == &addr && Self::send_pipelined_batch(s, &wire_buf, count) {
-                    sent = true;
+            if let Some((ref cur_addr, ref mut conn)) = conn_opt {
+                if cur_addr == &addr {
+                    let ok = match conn {
+                        PeerConn::Utcp(ref mut u) => Self::send_utcp_batch(u, &batch_frames),
+                        PeerConn::Tcp(ref mut s) => {
+                            wire_buf.clear();
+                            for f in &batch_frames {
+                                wire_buf.extend_from_slice(&(f.len() as u32).to_le_bytes());
+                                wire_buf.extend_from_slice(f);
+                            }
+                            Self::send_pipelined_batch(s, &wire_buf, batch_frames.len())
+                        }
+                    };
+                    if ok {
+                        sent = true;
+                    } else {
+                        conn_opt = None;
+                    }
                 } else {
-                    stream_opt = None;
+                    conn_opt = None;
+                }
+            }
+            if !sent && use_utcp {
+                let ucfg = xstor_utcp::UtcpConfig {
+                    io_timeout: Duration::from_millis(500),
+                    ..xstor_utcp::UtcpConfig::default()
+                };
+                if let Ok(mut u) = xstor_utcp::UtcpStream::connect(&addr, ucfg) {
+                    if Self::send_utcp_batch(&mut u, &batch_frames) {
+                        conn_opt = Some((addr.clone(), PeerConn::Utcp(u)));
+                        sent = true;
+                    }
                 }
             }
             if !sent {
+                wire_buf.clear();
+                for f in &batch_frames {
+                    wire_buf.extend_from_slice(&(f.len() as u32).to_le_bytes());
+                    wire_buf.extend_from_slice(f);
+                }
                 if let Ok(mut s) = TcpStream::connect_timeout(
                     &addr
                         .parse()
@@ -289,8 +346,8 @@ impl PeerTransport {
                     let _ = s.set_nodelay(true);
                     let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
                     let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
-                    if Self::send_pipelined_batch(&mut s, &wire_buf, count) {
-                        stream_opt = Some((addr, s));
+                    if Self::send_pipelined_batch(&mut s, &wire_buf, batch_frames.len()) {
+                        conn_opt = Some((addr, PeerConn::Tcp(s)));
                     }
                 }
             }
@@ -303,6 +360,19 @@ pub struct RaftGroup {
     status: Arc<RwLock<SharedStatus>>,
     event_tx: SyncSender<RaftEvent>,
     next_proposal_id: AtomicU64,
+}
+
+/// Deterministic non-zero Raft voter ID derived from peer address (FNV-1a 64-bit).
+/// Guarantees a dynamically migrated / added Meta-Shard replica gets the EXACT SAME `raft_id`
+/// on every existing peer and on itself regardless of peer list order or join time!
+#[inline]
+fn stable_peer_id(addr: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in addr.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (h & 0x7FFF_FFFF_FFFF_FFFF).max(1)
 }
 
 impl RaftGroup {
@@ -321,8 +391,8 @@ impl RaftGroup {
         let mut id_to_addr = HashMap::new();
         let mut addr_to_id = HashMap::new();
         let mut voters = Vec::with_capacity(peers.len());
-        for (i, p) in peers.iter().enumerate() {
-            let id = (i + 1) as u64;
+        for p in &peers {
+            let id = stable_peer_id(p);
             id_to_addr.insert(id, p.clone());
             addr_to_id.insert(p.clone(), id);
             voters.push(id);
@@ -344,7 +414,6 @@ impl RaftGroup {
             peers: peers.clone(),
             id_to_addr,
             addr_to_id,
-            next_peer_id: (peers.len() as u64) + 1,
         }));
 
         let (event_tx, event_rx) = mpsc::sync_channel::<RaftEvent>(4096);
@@ -629,7 +698,22 @@ impl RaftGroup {
         status: &Arc<RwLock<SharedStatus>>,
     ) {
         match ev {
-            RaftEvent::Step(msg) => {
+            RaftEvent::Step(mut msg) => {
+                // Ignore messages from unknown / evicted peers so zombie replicas cannot bump term
+                // or disrupt an active healthy Raft leader!
+                if !status.read().unwrap().id_to_addr.contains_key(&msg.from) {
+                    return;
+                }
+                // Crash-restart safety: if this replica restarted with a shorter in-memory Raft log
+                // while the Leader still remembers pre-crash `matched >= commit`, clamp incoming
+                // `MsgHeartbeat.commit` to `local_last` so `raft_log.commit_to()` NEVER panics
+                // and the Leader seamlessly catches this replica up via `MsgAppend` / `MsgSnapshot`!
+                if msg.get_msg_type() == raft::eraftpb::MessageType::MsgHeartbeat {
+                    let local_last = raw_node.raft.raft_log.last_index();
+                    if msg.commit > local_last {
+                        msg.commit = local_last;
+                    }
+                }
                 let _ = raw_node.step(msg);
             }
             RaftEvent::Propose {
@@ -670,8 +754,7 @@ impl RaftGroup {
                     let mut st = status.write().unwrap();
                     for p in &new_peers {
                         if !st.addr_to_id.contains_key(p) {
-                            let id = st.next_peer_id;
-                            st.next_peer_id += 1;
+                            let id = stable_peer_id(p);
                             st.id_to_addr.insert(id, p.clone());
                             st.addr_to_id.insert(p.clone(), id);
                             to_add.push(id);
@@ -808,7 +891,12 @@ impl RaftGroup {
             let _ = raw_node.mut_store().mem.wl().append(entries);
         }
         if let Some(hs) = ready.hs() {
-            raw_node.mut_store().mem.wl().set_hardstate(hs.clone());
+            let mut safe_hs = hs.clone();
+            let last = raw_node.store().mem.last_index().unwrap_or(0);
+            if safe_hs.commit > last {
+                safe_hs.commit = last;
+            }
+            raw_node.mut_store().mem.wl().set_hardstate(safe_hs);
         }
 
         // 5. Send persisted messages (e.g. Follower's MsgAppendResponse after durable NVMe WAL sync!)
@@ -819,12 +907,13 @@ impl RaftGroup {
         // 6. Advance Ready -> process LightReady (more messages + newly committed entries!)
         let mut light_rd = raw_node.advance(ready);
         if let Some(commit) = light_rd.commit_index() {
+            let last = raw_node.store().mem.last_index().unwrap_or(0);
             raw_node
                 .mut_store()
                 .mem
                 .wl()
                 .mut_hard_state()
-                .set_commit(commit);
+                .set_commit(commit.min(last));
         }
         for msg in light_rd.take_messages() {
             transport.send_msg(msg);

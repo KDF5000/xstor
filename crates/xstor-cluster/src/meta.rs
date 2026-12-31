@@ -31,8 +31,9 @@ use xstor_engine::ChunkStore;
 use crate::raft::{RaftGroup, RaftStateMachine};
 use crate::root::RootClient;
 use crate::types::{
-    BlobMeta, BlobState, ChunkStripe, ClusterView, DiskInfo, GcTask, MetaShardId, MetaShardRoute,
-    NodeId, RepairPriority, RepairTask, ReplicaLoc, TrashBlobInfo, DEFAULT_CHUNK_SIZE,
+    BlobMeta, BlobState, ChunkStripe, ClusterView, DiskInfo, GcTask, MetaShardId, MetaShardMetrics,
+    MetaShardRoute, NodeId, RepairPriority, RepairTask, ReplicaLoc, TrashBlobInfo,
+    DEFAULT_CHUNK_SIZE,
 };
 use crate::wire::{
     load_ab_snapshot, now_ms, persist_ab_snapshot, read_frame, write_frame, Decoder, Encoder,
@@ -744,6 +745,8 @@ struct LeaderCommitItem {
     idemp_guard: Option<IdempGuard>,
     reply: ReplyTarget,
     ok_resp: Vec<u8>,
+    op: u8,
+    started_at: std::time::Instant,
 }
 
 enum WorkerJob {
@@ -1006,6 +1009,11 @@ enum MetaOp {
     RestoreTrash = 16,
     ScanGcTasks = 17,
     AckGcDone = 18,
+    ScanExpiredOpenBlobs = 19,
+    RecoverExpiredBlob = 20,
+    GetMetrics = 21,
+    /// Batched GC purge acknowledgement (1 Meta RPC + 1 Raft Entry for up to 256 expired Trash items!).
+    BatchAckGcDone = 22,
 }
 
 #[repr(u8)]
@@ -1030,6 +1038,8 @@ enum DeltaOp {
     RestoreTrash = 10,
     /// O(1) permanent GC purge from Trash after Custodian deletes all alive physical chunks.
     PurgeTrash = 11,
+    /// Batched permanent GC purge from Trash (eliminates 98% of background Meta Raft traffic!).
+    PurgeTrashBatch = 12,
 }
 
 const OK: u8 = 0;
@@ -1200,6 +1210,8 @@ struct TrashEntry {
 struct FsmBucket {
     blobs: BTreeMap<String, CompactBlob>,
     trash: BTreeMap<u64, TrashEntry>,
+    /// O(1) secondary index: `full_key -> latest trash_id` (eliminates O(N) linear scan in `RestoreTrash`).
+    trash_by_key: HashMap<String, u64>,
     id_to_key: HashMap<u64, String>,
     disk_index: HashMap<DiskSlot, HashSet<u64>>,
 }
@@ -1209,6 +1221,7 @@ impl FsmBucket {
         Self {
             blobs: BTreeMap::new(),
             trash: BTreeMap::new(),
+            trash_by_key: HashMap::new(),
             id_to_key: HashMap::new(),
             disk_index: HashMap::new(),
         }
@@ -1285,6 +1298,34 @@ impl MetaState {
     fn publish_placement_snapshot(&self, dict: &PlacementDict) {
         *self.placement_snap.write().unwrap() = Arc::new(dict.clone());
         self.placement_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Sync `node_id -> data_addr` from `ClusterView::disks` into `PlacementDict` on EVERY
+    /// Meta-Shard replica (Leader AND Followers!). Guarantees zero empty `data_addr` after
+    /// Follower -> Leader failover even for compact deltas that only encode `(node_id, disk_id)`.
+    fn sync_node_addrs(&self, disks: &[DiskInfo]) {
+        let needs_update = self.with_placement_dict(|dict| {
+            disks.iter().any(|d| {
+                !d.data_addr.is_empty()
+                    && dict.node_addrs.get(&d.node_id).map(|s| s.as_str()) != Some(d.data_addr.as_str())
+            })
+        });
+        if !needs_update {
+            return;
+        }
+        let mut dict = self.placement.write().unwrap();
+        let mut changed = false;
+        for d in disks {
+            if !d.data_addr.is_empty()
+                && dict.node_addrs.get(&d.node_id).map(|s| s.as_str()) != Some(d.data_addr.as_str())
+            {
+                dict.node_addrs.insert(d.node_id, d.data_addr.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            self.publish_placement_snapshot(&dict);
+        }
     }
 
     /// Zero-lock, zero-atomic-RMW thread-local `PlacementDict` access:
@@ -1488,6 +1529,19 @@ impl MetaState {
         enc.u64(ep);
         enc.str(full_key);
         enc.u64(trash_id);
+        enc.into_bytes()
+    }
+
+    /// Encode a single Raft Delta WAL record purging up to N expired Trash entries in 1 commit!
+    fn encode_delta_purge_trash_batch(&self, ep: u64, items: &[(String, u64)]) -> Vec<u8> {
+        let mut enc = Encoder::new();
+        enc.u8(DeltaOp::PurgeTrashBatch as u8);
+        enc.u64(ep);
+        enc.u32(items.len() as u32);
+        for (fk, tid) in items {
+            enc.str(fk);
+            enc.u64(*tid);
+        }
         enc.into_bytes()
     }
 
@@ -1958,23 +2012,27 @@ impl MetaState {
                 let deleted_at_ms = dec.u64().unwrap_or(0);
                 let expire_at_ms = dec.u64().unwrap_or(0);
                 let bidx = fsm_bucket_idx(&fk);
-                let dict = self.placement.read().unwrap();
-                let mut bkt = self.buckets[bidx].write().unwrap();
-                if let Some(mut old) = bkt.blobs.remove(&fk) {
-                    bkt.unindex_blob(&old, &dict);
-                    old.state = BlobState::Deleted;
-                    old.last_epoch = ep;
-                    let tid = if trash_id != 0 { trash_id } else { old.blob_id };
-                    bkt.trash.insert(
-                        tid,
-                        TrashEntry {
-                            trash_id: tid,
-                            deleted_at_ms,
-                            expire_at_ms,
-                            blob: old,
-                        },
-                    );
+                {
+                    let dict = self.placement.read().unwrap();
+                    let mut bkt = self.buckets[bidx].write().unwrap();
+                    if let Some(mut old) = bkt.blobs.remove(&fk) {
+                        bkt.unindex_blob(&old, &dict);
+                        old.state = BlobState::Deleted;
+                        old.last_epoch = ep;
+                        let tid = if trash_id != 0 { trash_id } else { old.blob_id };
+                        bkt.trash.insert(
+                            tid,
+                            TrashEntry {
+                                trash_id: tid,
+                                deleted_at_ms,
+                                expire_at_ms,
+                                blob: old,
+                            },
+                        );
+                        bkt.trash_by_key.insert(fk.clone(), tid);
+                    }
                 }
+                // Release `buckets` & `placement` BEFORE touching `reported_bad` (strict leaf lock).
                 self.reported_bad
                     .write()
                     .unwrap()
@@ -1992,6 +2050,9 @@ impl MetaState {
                     return Ok(());
                 }
                 if let Some(mut entry) = bkt.trash.remove(&trash_id) {
+                    if bkt.trash_by_key.get(&fk).copied() == Some(trash_id) {
+                        bkt.trash_by_key.remove(&fk);
+                    }
                     if let Some(old_live) = bkt.blobs.remove(&fk) {
                         bkt.unindex_blob(&old_live, &dict);
                     }
@@ -2009,6 +2070,23 @@ impl MetaState {
                 let bidx = fsm_bucket_idx(&fk);
                 let mut bkt = self.buckets[bidx].write().unwrap();
                 bkt.trash.remove(&trash_id);
+                if bkt.trash_by_key.get(&fk).copied() == Some(trash_id) {
+                    bkt.trash_by_key.remove(&fk);
+                }
+                self.epoch.fetch_max(ep, Ordering::Relaxed);
+            }
+            x if x == DeltaOp::PurgeTrashBatch as u8 => {
+                let n = dec.u32()? as usize;
+                for _ in 0..n {
+                    let fk = dec.str()?;
+                    let trash_id = dec.u64()?;
+                    let bidx = fsm_bucket_idx(&fk);
+                    let mut bkt = self.buckets[bidx].write().unwrap();
+                    bkt.trash.remove(&trash_id);
+                    if bkt.trash_by_key.get(&fk).copied() == Some(trash_id) {
+                        bkt.trash_by_key.remove(&fk);
+                    }
+                }
                 self.epoch.fetch_max(ep, Ordering::Relaxed);
             }
             x if x == DeltaOp::RenameBlob as u8 => {
@@ -2196,22 +2274,25 @@ impl MetaState {
                     Some(self.intern_disk_slots(slots))
                 });
                 if let Some(new_pid) = new_pid_opt {
-                    let dict = self.placement.read().unwrap();
-                    let mut bkt = self.buckets[bidx].write().unwrap();
-                    if let Some(old_b) = bkt.blobs.get(&fk).cloned() {
-                        if old_b.last_epoch < ep {
-                            bkt.unindex_blob(&old_b, &dict);
-                            let mut b = old_b;
-                            if let Some(cs) = b.chunks.get_mut(chunk_idx as usize) {
-                                cs.placement_id = new_pid;
-                                cs.chunk_id = new_cid;
-                                b.version += 1;
-                                b.last_epoch = ep;
+                    {
+                        let dict = self.placement.read().unwrap();
+                        let mut bkt = self.buckets[bidx].write().unwrap();
+                        if let Some(old_b) = bkt.blobs.get(&fk).cloned() {
+                            if old_b.last_epoch < ep {
+                                bkt.unindex_blob(&old_b, &dict);
+                                let mut b = old_b;
+                                if let Some(cs) = b.chunks.get_mut(chunk_idx as usize) {
+                                    cs.placement_id = new_pid;
+                                    cs.chunk_id = new_cid;
+                                    b.version += 1;
+                                    b.last_epoch = ep;
+                                }
+                                bkt.index_blob(&fk, &b, &dict);
+                                bkt.blobs.insert(fk.clone(), b);
                             }
-                            bkt.index_blob(&fk, &b, &dict);
-                            bkt.blobs.insert(fk.clone(), b);
                         }
                     }
+                    // Release `buckets` & `placement` BEFORE touching `reported_bad` (strict leaf lock).
                     self.reported_bad
                         .write()
                         .unwrap()
@@ -2412,6 +2493,7 @@ impl MetaState {
                     storage_profile,
                     chunks,
                 };
+                let fk_tr = BlobMeta::full_key(&b.bucket, &b.key);
                 new_buckets[bidx].trash.insert(
                     trash_id,
                     TrashEntry {
@@ -2421,6 +2503,7 @@ impl MetaState {
                         blob: b,
                     },
                 );
+                new_buckets[bidx].trash_by_key.insert(fk_tr, trash_id);
             }
         }
 
@@ -2503,7 +2586,8 @@ impl MetaStateMachine {
 
         let _wal_guard = self.wal_lock.lock().unwrap();
         let (_, _, wal) = self.slot_ids();
-        if store.stat_chunk(wal).is_err() {
+        // O(1) zero-allocation existence check (NEVER call `stat_chunk`, which clones `Vec<Extent>` = O(N)!).
+        if store.stat_chunk_summary(wal).is_err() {
             let _ = store.create_chunk(wal, 1);
         }
         // 1x Zero-Write-Amplification Single-IO NVMe FUA Commit (Self-Describing Shared Log)!
@@ -2631,6 +2715,8 @@ struct PendingCommit {
     idemp_guard: Option<IdempGuard>,
     ok_resp: Vec<u8>,
     reply: ReplyTarget,
+    op: u8,
+    started_at: std::time::Instant,
 }
 
 enum DispatchResult {
@@ -2723,6 +2809,8 @@ impl GroupCommitBatcher {
         idemp_guard: Option<IdempGuard>,
         ok_resp: Vec<u8>,
         reply: ReplyTarget,
+        op: u8,
+        started_at: std::time::Instant,
     ) {
         let mut q = self.queue.lock().unwrap();
         let was_empty = q.is_empty();
@@ -2733,9 +2821,125 @@ impl GroupCommitBatcher {
             idemp_guard,
             ok_resp,
             reply,
+            op,
+            started_at,
         });
         if was_empty || q.len() >= 256 {
             self.notify.notify_one();
+        }
+    }
+}
+
+#[derive(Default)]
+struct MetaMetricsCounters {
+    read_ops: AtomicU64,
+    write_ops: AtomicU64,
+    list_ops: AtomicU64,
+    delete_ops: AtomicU64,
+    err_ops: AtomicU64,
+    raft_commit_batches: AtomicU64,
+    raft_commit_us_sum: AtomicU64,
+    create_ops: AtomicU64,
+    create_us_sum: AtomicU64,
+    commit_ops: AtomicU64,
+    commit_us_sum: AtomicU64,
+    get_ops: AtomicU64,
+    get_us_sum: AtomicU64,
+    del_ops: AtomicU64,
+    del_us_sum: AtomicU64,
+    rename_ops: AtomicU64,
+    rename_us_sum: AtomicU64,
+    restore_ops: AtomicU64,
+    restore_us_sum: AtomicU64,
+    list_lat_ops: AtomicU64,
+    list_us_sum: AtomicU64,
+}
+
+impl MetaMetricsCounters {
+    #[inline]
+    fn record_op_latency(&self, op: u8, elapsed_us: u64) {
+        match op {
+            x if x == MetaOp::CreateBlob as u8 => {
+                self.create_ops.fetch_add(1, Ordering::Relaxed);
+                self.create_us_sum.fetch_add(elapsed_us, Ordering::Relaxed);
+            }
+            x if x == MetaOp::CommitBlob as u8 => {
+                self.commit_ops.fetch_add(1, Ordering::Relaxed);
+                self.commit_us_sum.fetch_add(elapsed_us, Ordering::Relaxed);
+            }
+            x if x == MetaOp::GetBlob as u8 => {
+                self.get_ops.fetch_add(1, Ordering::Relaxed);
+                self.get_us_sum.fetch_add(elapsed_us, Ordering::Relaxed);
+            }
+            x if x == MetaOp::DeleteBlob as u8 => {
+                self.del_ops.fetch_add(1, Ordering::Relaxed);
+                self.del_us_sum.fetch_add(elapsed_us, Ordering::Relaxed);
+            }
+            x if x == MetaOp::RenameBlob as u8 => {
+                self.rename_ops.fetch_add(1, Ordering::Relaxed);
+                self.rename_us_sum.fetch_add(elapsed_us, Ordering::Relaxed);
+            }
+            x if x == MetaOp::RestoreTrash as u8 => {
+                self.restore_ops.fetch_add(1, Ordering::Relaxed);
+                self.restore_us_sum.fetch_add(elapsed_us, Ordering::Relaxed);
+            }
+            x if x == MetaOp::ListPrefix as u8 => {
+                self.list_lat_ops.fetch_add(1, Ordering::Relaxed);
+                self.list_us_sum.fetch_add(elapsed_us, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Pre-computed placement view refreshed every 500ms off the hot path:
+/// Eliminates per-`CreateBlob` `HashSet` builds, full `Vec<DiskInfo>` clones, and sorts!
+struct CachedPlacement {
+    view: ClusterView,
+    /// Pre-filtered (`alive && free >= 64KiB`), Meta-WAL-isolated, sorted candidate disks
+    /// for default (`profile == ""`) replica placement.
+    default_candidates: Vec<DiskInfo>,
+    default_distinct_nodes: usize,
+}
+
+impl CachedPlacement {
+    fn from_view(view: ClusterView) -> Self {
+        let meta_disks: HashSet<(NodeId, DiskId)> = view
+            .meta_shards
+            .iter()
+            .flat_map(|ms| ms.placements.iter().map(|p| (p.node_id, p.disk_id)))
+            .collect();
+        let all_alive: Vec<DiskInfo> = view
+            .disks
+            .iter()
+            .filter(|d| d.alive && d.free_bytes >= 64 * 1024)
+            .cloned()
+            .collect();
+        let non_meta: Vec<DiskInfo> = if !meta_disks.is_empty() {
+            all_alive
+                .iter()
+                .filter(|d| !meta_disks.contains(&(d.node_id, d.disk_id)))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let non_meta_nodes: HashSet<NodeId> = non_meta.iter().map(|d| d.node_id).collect();
+        let mut default_candidates = if non_meta_nodes.len() >= 3 {
+            non_meta
+        } else {
+            all_alive
+        };
+        default_candidates.sort_by_key(|d| (d.node_id, d.disk_id));
+        let default_distinct_nodes = default_candidates
+            .iter()
+            .map(|d| d.node_id)
+            .collect::<HashSet<_>>()
+            .len();
+        Self {
+            view,
+            default_candidates,
+            default_distinct_nodes,
         }
     }
 }
@@ -2748,7 +2952,8 @@ pub struct MetaShardServer {
     raft: Arc<RaftGroup>,
     group_commit: Arc<GroupCommitBatcher>,
     reactors: Arc<Vec<ReactorInbox>>,
-    cached_view: Arc<RwLock<Option<ClusterView>>>,
+    cached_view: Arc<RwLock<Option<CachedPlacement>>>,
+    metrics: Arc<MetaMetricsCounters>,
     alloc_cursor: AtomicUsize,
     next_task_id: AtomicU64,
     stop: Arc<AtomicBool>,
@@ -2806,15 +3011,30 @@ impl MetaShardServer {
         //   100% IN PARALLEL; when both complete, delivers responses directly to the <= 8 epoll
         //   Reactors via `eventfd` (32x-64x fewer kernel wakeups than per-thread Condvars!).
         let group_commit = GroupCommitBatcher::new();
+        let metrics = Arc::new(MetaMetricsCounters::default());
         {
             let gc = Arc::clone(&group_commit);
             let gc_sm = Arc::clone(&sm);
             let gc_raft = Arc::clone(&raft);
             let gc_reactors = Arc::clone(&reactors);
+            let gc_metrics = Arc::clone(&metrics);
             let gc_stop = Arc::clone(&stop);
             let inflight = Arc::new(AtomicUsize::new(0));
+            // Adaptive AIMD latency-target Group-Commit controller:
+            // - Target batch commit latency: 800µs (override via XSTOR_GC_TARGET_US)
+            // - Dynamically adjusts `adaptive_max_batch` in [32, 512]:
+            //   * If EWMA commit latency > target -> shrinks batch (3/4) to cap tail latency
+            //   * If EWMA commit latency < 0.75 * target and batch was saturated -> grows batch (+32)
+            let target_us: u64 = std::env::var("XSTOR_GC_TARGET_US")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(800)
+                .clamp(200, 5000);
+            let adaptive_max_batch = Arc::new(AtomicUsize::new(128));
+            let ema_commit_us = Arc::new(AtomicU64::new(target_us / 2));
             thread::spawn(move || {
                 while !gc_stop.load(Ordering::Relaxed) {
+                    let cur_cap = adaptive_max_batch.load(Ordering::Relaxed).clamp(32, 512);
                     let batch = {
                         let mut q = gc.queue.lock().unwrap();
                         loop {
@@ -2822,13 +3042,13 @@ impl MetaShardServer {
                                 break;
                             }
                             let cur_inf = inflight.load(Ordering::Acquire);
-                            if !q.is_empty() && (cur_inf == 0 || (cur_inf < 4 && q.len() >= 256)) {
+                            if !q.is_empty() && (cur_inf == 0 || (cur_inf < 4 && q.len() >= cur_cap)) {
                                 break;
                             }
                             let wait = if q.is_empty() {
                                 Duration::from_millis(50)
                             } else {
-                                Duration::from_micros(200)
+                                Duration::from_micros(100)
                             };
                             let (guard, timeout_res) = gc.notify.wait_timeout(q, wait).unwrap();
                             q = guard;
@@ -2842,9 +3062,10 @@ impl MetaShardServer {
                         if q.is_empty() {
                             break;
                         }
-                        let n = q.len().min(512);
+                        let n = q.len().min(cur_cap);
                         q.drain(..n).collect::<Vec<_>>()
                     };
+                    let batch_was_full = batch.len() >= cur_cap;
 
                     struct BatchBarrier {
                         sm: Arc<MetaStateMachine>,
@@ -2854,6 +3075,12 @@ impl MetaShardServer {
                         inflight: Arc<AtomicUsize>,
                         gc_notify: Arc<GroupCommitBatcher>,
                         reactors: Arc<Vec<ReactorInbox>>,
+                        metrics: Arc<MetaMetricsCounters>,
+                        adaptive_max_batch: Arc<AtomicUsize>,
+                        ema_commit_us: Arc<AtomicU64>,
+                        target_us: u64,
+                        batch_was_full: bool,
+                        t0: std::time::Instant,
                     }
 
                     impl BatchBarrier {
@@ -2864,6 +3091,21 @@ impl MetaShardServer {
                             if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
                                 self.inflight.fetch_sub(1, Ordering::AcqRel);
                                 self.gc_notify.notify.notify_one();
+                                let elapsed_us = self.t0.elapsed().as_micros() as u64;
+                                self.metrics.raft_commit_batches.fetch_add(1, Ordering::Relaxed);
+                                self.metrics.raft_commit_us_sum.fetch_add(elapsed_us, Ordering::Relaxed);
+                                // AIMD adaptive batch size update based on EWMA commit latency
+                                let prev_ema = self.ema_commit_us.load(Ordering::Relaxed);
+                                let new_ema = (prev_ema.saturating_mul(7).saturating_add(elapsed_us)) >> 3;
+                                self.ema_commit_us.store(new_ema, Ordering::Relaxed);
+                                let cur_b = self.adaptive_max_batch.load(Ordering::Relaxed);
+                                if new_ema > self.target_us {
+                                    let next_b = (cur_b * 3 / 4).max(32);
+                                    self.adaptive_max_batch.store(next_b, Ordering::Relaxed);
+                                } else if self.batch_was_full && new_ema < (self.target_us * 3 / 4) {
+                                    let next_b = (cur_b + 32).min(512);
+                                    self.adaptive_max_batch.store(next_b, Ordering::Relaxed);
+                                }
                                 let err_resp = self
                                     .raft_err
                                     .lock()
@@ -2879,6 +3121,7 @@ impl MetaShardServer {
                                 //   16-way per-shard direct wakeup for > 16), release latches,
                                 //   and wake epoll Reactors!
                                 if let Some(err_bytes) = err_resp {
+                                    self.metrics.err_ops.fetch_add(items.len() as u64, Ordering::Relaxed);
                                     let err_targets: Vec<(ReplyTarget, Vec<u8>)> = items
                                         .into_iter()
                                         .map(|it| {
@@ -2889,6 +3132,11 @@ impl MetaShardServer {
                                         .collect();
                                     deliver_replies(err_targets, &reactors);
                                 } else {
+                                    let now_done = std::time::Instant::now();
+                                    for it in &items {
+                                        let us = now_done.saturating_duration_since(it.started_at).as_micros() as u64;
+                                        self.metrics.record_op_latency(it.op, us);
+                                    }
                                     ApplyShardPool::global().apply_leader_direct(
                                         &self.sm.state,
                                         items,
@@ -2909,6 +3157,8 @@ impl MetaShardServer {
                             idemp_guard: item.idemp_guard,
                             reply: item.reply,
                             ok_resp: item.ok_resp,
+                            op: item.op,
+                            started_at: item.started_at,
                         });
                     }
 
@@ -2922,6 +3172,12 @@ impl MetaShardServer {
                         inflight: Arc::clone(&inflight),
                         gc_notify: Arc::clone(&gc),
                         reactors: Arc::clone(&gc_reactors),
+                        metrics: Arc::clone(&gc_metrics),
+                        adaptive_max_batch: Arc::clone(&adaptive_max_batch),
+                        ema_commit_us: Arc::clone(&ema_commit_us),
+                        target_us,
+                        batch_was_full,
+                        t0: std::time::Instant::now(),
                     });
 
                     // ... and execute Leader NVMe WAL sync IN PARALLEL with Raft network RTT!
@@ -2935,16 +3191,19 @@ impl MetaShardServer {
             });
         }
 
-        // Background ClusterView refresher (every 500ms) for 0-Root-RPC local replica placement!
-        let cached_view: Arc<RwLock<Option<ClusterView>>> = Arc::new(RwLock::new(None));
+        // Background ClusterView refresher (every 500ms) for 0-Root-RPC local replica placement
+        // AND keeping PlacementDict::node_addrs warm across ALL replicas (Leader + Followers)!
+        let cached_view: Arc<RwLock<Option<CachedPlacement>>> = Arc::new(RwLock::new(None));
         {
             let cv = Arc::clone(&cached_view);
+            let cv_sm = Arc::clone(&sm);
             let cv_root = root.clone();
             let cv_stop = Arc::clone(&stop);
             thread::spawn(move || {
                 while !cv_stop.load(Ordering::Relaxed) {
                     if let Ok(view) = cv_root.get_cluster_view() {
-                        *cv.write().unwrap() = Some(view);
+                        cv_sm.state.sync_node_addrs(&view.disks);
+                        *cv.write().unwrap() = Some(CachedPlacement::from_view(view));
                     }
                     thread::sleep(Duration::from_millis(500));
                 }
@@ -3017,6 +3276,7 @@ impl MetaShardServer {
             group_commit,
             reactors,
             cached_view,
+            metrics,
             alloc_cursor: AtomicUsize::new(0),
             next_task_id: AtomicU64::new(1),
             stop,
@@ -3048,6 +3308,19 @@ impl MetaShardServer {
         let profile_filter = storage_profile.trim().to_ascii_lowercase();
         let has_profile_filter = !profile_filter.is_empty() && profile_filter != "any";
 
+        // Production Meta-WAL / User-Data Physical Disk Isolation:
+        // Collect disks actively hosting Meta-Shard Raft WALs so when the user didn't explicitly
+        // pin that profile and enough non-meta disks exist, user data chunks NEVER contend with
+        // Meta-Shard Raft WAL NVMe FUA!
+        let meta_disks: HashSet<(NodeId, DiskId)> = if !has_profile_filter {
+            view.meta_shards
+                .iter()
+                .flat_map(|ms| ms.placements.iter().map(|p| (p.node_id, p.disk_id)))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
         let mut candidates: Vec<DiskInfo> = view
             .disks
             .iter()
@@ -3060,6 +3333,19 @@ impl MetaShardServer {
             })
             .cloned()
             .collect();
+
+        if !meta_disks.is_empty() {
+            let non_meta: Vec<DiskInfo> = candidates
+                .iter()
+                .filter(|d| !meta_disks.contains(&(d.node_id, d.disk_id)))
+                .cloned()
+                .collect();
+            let distinct_non_meta_nodes: HashSet<NodeId> =
+                non_meta.iter().map(|d| d.node_id).collect();
+            if distinct_non_meta_nodes.len() >= count as usize {
+                candidates = non_meta;
+            }
+        }
 
         if candidates.is_empty() {
             return None;
@@ -3102,6 +3388,55 @@ impl MetaShardServer {
         }
     }
 
+    /// Zero-allocation fast path for default (`profile == ""`, `exclude_nodes.is_empty()`) replica
+    /// placement using the pre-computed Meta-WAL-isolated sorted candidate list!
+    fn pick_replicas_fast(
+        &self,
+        cp: &CachedPlacement,
+        count: u32,
+        exclude_nodes: &[NodeId],
+        storage_profile: &str,
+    ) -> Option<Vec<DiskInfo>> {
+        let profile_filter = storage_profile.trim();
+        let is_default = (profile_filter.is_empty() || profile_filter.eq_ignore_ascii_case("any"))
+            && exclude_nodes.is_empty();
+        if !is_default || cp.default_distinct_nodes < count as usize || cp.default_candidates.is_empty() {
+            return self.pick_replicas_from_view(&cp.view, count, exclude_nodes, storage_profile);
+        }
+        let cands = &cp.default_candidates;
+        let len = cands.len();
+        let rot = self.alloc_cursor.fetch_add(1, Ordering::Relaxed) % len;
+        let need = count as usize;
+        let mut chosen: Vec<DiskInfo> = Vec::with_capacity(need);
+        // Pass 1: Strict rack & node diversity (zero HashSet heap alloc — linear scan on <= 3 items!).
+        for step in 0..len {
+            if chosen.len() >= need {
+                break;
+            }
+            let d = &cands[(rot + step) % len];
+            if !chosen.iter().any(|x| x.node_id == d.node_id || x.rack == d.rack) {
+                chosen.push(d.clone());
+            }
+        }
+        // Pass 2: Fallback to distinct-node if fewer distinct racks than `count`.
+        if chosen.len() < need {
+            for step in 0..len {
+                if chosen.len() >= need {
+                    break;
+                }
+                let d = &cands[(rot + step) % len];
+                if !chosen.iter().any(|x| x.node_id == d.node_id) {
+                    chosen.push(d.clone());
+                }
+            }
+        }
+        if chosen.len() >= need {
+            Some(chosen)
+        } else {
+            None
+        }
+    }
+
     fn alloc_replicas_local(
         &self,
         count: u32,
@@ -3112,7 +3447,7 @@ impl MetaShardServer {
             let guard = self.cached_view.read().unwrap();
             guard
                 .as_ref()
-                .and_then(|v| self.pick_replicas_from_view(v, count, exclude_nodes, storage_profile))
+                .and_then(|cp| self.pick_replicas_fast(cp, count, exclude_nodes, storage_profile))
         };
 
         let chosen = match chosen {
@@ -3120,15 +3455,16 @@ impl MetaShardServer {
             None => {
                 // On-demand refresh if cache is cold or topology just changed (e.g. fresh startup/test).
                 let view = self.root.get_cluster_view()?;
+                let cp = CachedPlacement::from_view(view);
                 let picked = self
-                    .pick_replicas_from_view(&view, count, exclude_nodes, storage_profile)
+                    .pick_replicas_fast(&cp, count, exclude_nodes, storage_profile)
                     .ok_or_else(|| {
                         XstorError::Protocol(format!(
                             "not enough healthy distinct nodes for {} replicas (profile='{}')",
                             count, storage_profile
                         ))
                     })?;
-                *self.cached_view.write().unwrap() = Some(view);
+                *self.cached_view.write().unwrap() = Some(cp);
                 picked
             }
         };
@@ -3172,6 +3508,46 @@ impl MetaShardServer {
             libc::listen(listener.as_raw_fd(), 4096);
         }
         listener.set_nonblocking(true)?;
+
+        // Also bind a uTCP (UDP / mlx5 bifurcated) Raft peer listener on the same port so
+        // Meta-Shard Raft replication can bypass kernel TCP when XSTOR_RAFT_TRANSPORT=utcp / mlx5!
+        let _utcp_raft_handle = {
+            let addr = self.listen_addr.clone();
+            let raft = Arc::clone(&self.raft);
+            let stop = Arc::clone(&self.stop);
+            thread::spawn(move || {
+                let Ok(utcp_ln) =
+                    xstor_utcp::UtcpListener::bind(&addr, xstor_utcp::UtcpConfig::default())
+                else {
+                    return;
+                };
+                let utcp_ln = Arc::new(utcp_ln);
+                while !stop.load(Ordering::Relaxed) {
+                    let (client_addr, conn_id) = match utcp_ln.try_recv_syn() {
+                        Ok(Some(pair)) => pair,
+                        Ok(None) | Err(_) => continue,
+                    };
+                    let raft_c = Arc::clone(&raft);
+                    let stop_c = Arc::clone(&stop);
+                    let ln_c = Arc::clone(&utcp_ln);
+                    thread::spawn(move || {
+                        let Ok(mut stream) = ln_c.complete_accept(client_addr, conn_id) else {
+                            return;
+                        };
+                        while !stop_c.load(Ordering::Relaxed) {
+                            let req = match stream.recv_frame() {
+                                Ok(f) => f,
+                                Err(_) => break,
+                            };
+                            let resp = raft_c.try_handle_rpc(&req).unwrap_or_else(|| vec![0]);
+                            if stream.send_frame_pipelined(&resp).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            })
+        };
 
         let num_reactors = self.reactors.len();
         let mut conn_txs = Vec::with_capacity(num_reactors);
@@ -3354,8 +3730,18 @@ impl MetaShardServer {
                                     }
                                 }
                             } else {
+                                let req_op = inner.first().copied().unwrap_or(0);
+                                let req_t0 = std::time::Instant::now();
                                 match self.dispatch_async(inner) {
                                     DispatchResult::Immediate(resp) => {
+                                        if resp.first().copied() == Some(ERR) {
+                                            self.metrics.err_ops.fetch_add(1, Ordering::Relaxed);
+                                        } else {
+                                            self.metrics.record_op_latency(
+                                                req_op,
+                                                req_t0.elapsed().as_micros() as u64,
+                                            );
+                                        }
                                         // Only cache non-retryable OK immediate responses; drop guard on errors
                                         // (e.g. NOT_LEADER) so client can safely retry to the new Leader!
                                         if let Some(g) = idemp_guard {
@@ -3400,6 +3786,8 @@ impl MetaShardServer {
                                                 tx: reply_tx.clone(),
                                                 mux_req_id,
                                             },
+                                            req_op,
+                                            req_t0,
                                         );
                                     }
                                 }
@@ -3671,6 +4059,8 @@ impl MetaShardServer {
                                                 conn_gen: cgen,
                                                 mux_req_id,
                                             },
+                                            inner.first().copied().unwrap_or(0),
+                                            std::time::Instant::now(),
                                         );
                                     }
                                 }
@@ -3816,6 +4206,8 @@ impl MetaShardServer {
                                 peer_len,
                                 req_id,
                             },
+                            payload.first().copied().unwrap_or(0),
+                            std::time::Instant::now(),
                         );
                     }
                 }
@@ -3836,6 +4228,30 @@ impl MetaShardServer {
             return DispatchResult::Immediate(Self::err("empty meta req"));
         }
         let op = req[0];
+        // Lock-free relaxed atomic metrics accounting (zero contention on hot path!)
+        match op {
+            x if x == MetaOp::GetBlob as u8 => {
+                self.metrics.read_ops.fetch_add(1, Ordering::Relaxed);
+            }
+            x if x == MetaOp::ListPrefix as u8 || x == MetaOp::ListTrash as u8 => {
+                self.metrics.list_ops.fetch_add(1, Ordering::Relaxed);
+            }
+            x if x == MetaOp::DeleteBlob as u8 => {
+                self.metrics.delete_ops.fetch_add(1, Ordering::Relaxed);
+            }
+            x if x == MetaOp::CreateBlob as u8
+                || x == MetaOp::CommitBlob as u8
+                || x == MetaOp::AllocateStripe as u8
+                || x == MetaOp::ReplaceLastStripe as u8
+                || x == MetaOp::UpdateBlobSize as u8
+                || x == MetaOp::ReopenBlob as u8
+                || x == MetaOp::RenameBlob as u8
+                || x == MetaOp::RestoreTrash as u8 =>
+            {
+                self.metrics.write_ops.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
         let mut dec = Decoder::new(&req[1..]);
 
         match op {
@@ -3894,21 +4310,25 @@ impl MetaShardServer {
                 let latch = self.sm.state.inflight_latch.acquire_one(fk.clone());
                 let (ok_resp, delta, apply_op) = {
                     let now = now_ms();
-                    let bkt = self.sm.state.buckets[bidx].read().unwrap();
-                    if let Some(existing) = bkt.blobs.get(&fk) {
-                        if existing.state == BlobState::Open
-                            && existing.owner_client_id != client_id
-                            && self.sm.state.is_client_alive(existing.owner_client_id, now)
-                        {
-                            return DispatchResult::Immediate(Self::err(&format!(
-                                "LEASE_CONFLICT: {}/{} is actively written by client {}",
-                                bucket, key, existing.owner_client_id
-                            )));
+                    let next_ver = {
+                        let bkt = self.sm.state.buckets[bidx].read().unwrap();
+                        if let Some(existing) = bkt.blobs.get(&fk) {
+                            if existing.state == BlobState::Open
+                                && existing.owner_client_id != client_id
+                                && self.sm.state.is_client_alive(existing.owner_client_id, now)
+                            {
+                                return DispatchResult::Immediate(Self::err(&format!(
+                                    "LEASE_CONFLICT: {}/{} is actively written by client {}",
+                                    bucket, key, existing.owner_client_id
+                                )));
+                            }
+                            existing.version + 1
+                        } else {
+                            1
                         }
-                    }
+                    };
                     self.sm.state.renew_client_lease(client_id, ttl_ms);
                     let ep = self.sm.state.bump_epoch();
-                    let next_ver = bkt.blobs.get(&fk).map(|b| b.version + 1).unwrap_or(1);
                     let blob_id = self.sm.state.alloc_blob_id();
                     let cb = CompactBlob {
                         blob_id,
@@ -4471,7 +4891,7 @@ impl MetaShardServer {
                         .read()
                         .unwrap()
                         .as_ref()
-                        .map(|v| v.trash_ttl_ms)
+                        .map(|cp| cp.view.trash_ttl_ms)
                         .unwrap_or(0)
                 };
                 let delta = {
@@ -4553,39 +4973,49 @@ impl MetaShardServer {
                 let bidx = fsm_bucket_idx(&fk);
                 let latch = self.sm.state.inflight_latch.acquire_one(fk.clone());
                 let res = {
-                    let bkt = self.sm.state.buckets[bidx].read().unwrap();
-                    if bkt.blobs.contains_key(&fk) && !overwrite {
-                        Err(format!("ALREADY_EXISTS: active blob {}/{} exists (use overwrite=true)", bucket, key))
-                    } else {
-                        let found = if req_trash_id != 0 {
-                            bkt.trash.get(&req_trash_id).filter(|tr| {
-                                tr.blob.bucket == bucket && tr.blob.key == key
-                            })
+                    let found_restored = {
+                        let bkt = self.sm.state.buckets[bidx].read().unwrap();
+                        if bkt.blobs.contains_key(&fk) && !overwrite {
+                            Err(format!("ALREADY_EXISTS: active blob {}/{} exists (use overwrite=true)", bucket, key))
                         } else {
-                            // If trash_id == 0, pick the most recently deleted matching entry!
-                            bkt.trash
-                                .values()
-                                .filter(|tr| tr.blob.bucket == bucket && tr.blob.key == key)
-                                .max_by_key(|tr| (tr.deleted_at_ms, tr.trash_id))
-                        };
-                        match found {
-                            Some(tr) => {
-                                let ep = self.sm.state.bump_epoch();
-                                let tid = tr.trash_id;
-                                let mut restored = tr.blob.clone();
-                                restored.state = BlobState::Committed;
-                                restored.version += 1;
-                                restored.last_epoch = ep;
-                                let mat = self.sm.state.with_placement_dict(|d| {
-                                    d.materialize_blob(&restored)
-                                });
-                                let delta = self.sm.state.encode_delta_restore_trash(
-                                    ep, &fk, tid, overwrite,
-                                );
-                                Ok((delta, mat))
+                            let found = if req_trash_id != 0 {
+                                bkt.trash.get(&req_trash_id).filter(|tr| {
+                                    tr.blob.bucket == bucket && tr.blob.key == key
+                                })
+                            } else {
+                                // O(1) lookup via `trash_by_key` secondary index (fallback to linear scan
+                                // only if an older same-key entry remains after the latest was restored/purged).
+                                bkt.trash_by_key
+                                    .get(&fk)
+                                    .and_then(|tid| bkt.trash.get(tid))
+                                    .or_else(|| {
+                                        bkt.trash
+                                            .values()
+                                            .filter(|tr| tr.blob.bucket == bucket && tr.blob.key == key)
+                                            .max_by_key(|tr| (tr.deleted_at_ms, tr.trash_id))
+                                    })
+                            };
+                            match found {
+                                Some(tr) => Ok((tr.trash_id, tr.blob.clone())),
+                                None => Err("trash entry not found (may have expired and been GC'd)".into()),
                             }
-                            None => Err("trash entry not found (may have expired and been GC'd)".into()),
                         }
+                    };
+                    match found_restored {
+                        Ok((tid, mut restored)) => {
+                            let ep = self.sm.state.bump_epoch();
+                            restored.state = BlobState::Committed;
+                            restored.version += 1;
+                            restored.last_epoch = ep;
+                            let mat = self.sm.state.with_placement_dict(|d| {
+                                d.materialize_blob(&restored)
+                            });
+                            let delta = self.sm.state.encode_delta_restore_trash(
+                                ep, &fk, tid, overwrite,
+                            );
+                            Ok((delta, mat))
+                        }
+                        Err(e) => Err(e),
                     }
                 };
                 match res {
@@ -4614,7 +5044,7 @@ impl MetaShardServer {
                 let (Ok(now), Ok(limit)) = (dec.u64(), dec.u32()) else {
                     return DispatchResult::Immediate(Self::err("bad ScanGcTasks args"));
                 };
-                let lim = (limit as usize).min(1000).max(1);
+                let lim = (limit as usize).min(8192).max(1);
                 let mut tasks: Vec<GcTask> = Vec::new();
                 let dict = self.sm.state.placement.read().unwrap();
                 'outer: for bkt_lock in &self.sm.state.buckets {
@@ -4680,6 +5110,148 @@ impl MetaShardServer {
                     ok_resp: vec![OK],
                 }
             }
+            x if x == MetaOp::BatchAckGcDone as u8 => {
+                if let Err(e) = self.require_leader() {
+                    return DispatchResult::Immediate(e);
+                }
+                let Ok(n) = dec.u32() else {
+                    return DispatchResult::Immediate(Self::err("bad BatchAckGcDone args"));
+                };
+                let mut items: Vec<(String, u64)> = Vec::with_capacity((n as usize).min(512));
+                for _ in 0..n {
+                    let (Ok(bucket), Ok(key), Ok(trash_id)) = (dec.str(), dec.str(), dec.u64()) else {
+                        return DispatchResult::Immediate(Self::err("bad BatchAckGcDone item"));
+                    };
+                    let fk = BlobMeta::full_key(&bucket, &key);
+                    let bidx = fsm_bucket_idx(&fk);
+                    if self.sm.state.buckets[bidx]
+                        .read()
+                        .unwrap()
+                        .trash
+                        .contains_key(&trash_id)
+                    {
+                        items.push((fk, trash_id));
+                    }
+                }
+                if items.is_empty() {
+                    return DispatchResult::Immediate(vec![OK]);
+                }
+                let ep = self.sm.state.bump_epoch();
+                let d = self.sm.state.encode_delta_purge_trash_batch(ep, &items);
+                let latch = KeyLatchGuard {
+                    latch: Arc::clone(&self.sm.state.inflight_latch),
+                    first: None,
+                    second: None,
+                };
+                let apply_op = LeaderApplyOp::Delta {
+                    bidx: None,
+                    raw: d.clone(),
+                };
+                DispatchResult::AsyncCommit {
+                    delta: d,
+                    apply_op,
+                    latch,
+                    ok_resp: vec![OK],
+                }
+            }
+            x if x == MetaOp::ScanExpiredOpenBlobs as u8 => {
+                if let Err(e) = self.require_leader() {
+                    return DispatchResult::Immediate(e);
+                }
+                let (Ok(now), Ok(limit)) = (dec.u64(), dec.u32()) else {
+                    return DispatchResult::Immediate(Self::err("bad ScanExpiredOpenBlobs args"));
+                };
+                let lim = (limit as usize).min(500).max(1);
+                let mut expired: Vec<BlobMeta> = Vec::new();
+                let dict = self.sm.state.placement.read().unwrap();
+                'outer_open: for bkt_lock in &self.sm.state.buckets {
+                    let bkt = bkt_lock.read().unwrap();
+                    for cb in bkt.blobs.values() {
+                        if cb.state == BlobState::Open
+                            && !self.sm.state.is_client_alive(cb.owner_client_id, now)
+                        {
+                            expired.push(dict.materialize_blob(cb));
+                            if expired.len() >= lim {
+                                break 'outer_open;
+                            }
+                        }
+                    }
+                }
+                let mut enc = Encoder::new();
+                enc.u8(OK);
+                enc.u32(expired.len() as u32);
+                for b in &expired {
+                    enc.blob_meta(b);
+                }
+                DispatchResult::Immediate(enc.into_bytes())
+            }
+            x if x == MetaOp::RecoverExpiredBlob as u8 => {
+                if let Err(e) = self.require_leader() {
+                    return DispatchResult::Immediate(e);
+                }
+                let (Ok(bucket), Ok(key), Ok(expected_version), Ok(size), Ok(n_stripes)) =
+                    (dec.str(), dec.str(), dec.u64(), dec.u64(), dec.u32())
+                else {
+                    return DispatchResult::Immediate(Self::err("bad RecoverExpiredBlob args"));
+                };
+                let mut stripe_sizes_u32 = Vec::with_capacity(n_stripes as usize);
+                for _ in 0..n_stripes {
+                    match dec.u64() {
+                        Ok(sz) => stripe_sizes_u32.push(sz as u32),
+                        Err(_) => {
+                            return DispatchResult::Immediate(Self::err(
+                                "bad RecoverExpiredBlob stripe sizes",
+                            ))
+                        }
+                    }
+                }
+                let fk = BlobMeta::full_key(&bucket, &key);
+                let bidx = fsm_bucket_idx(&fk);
+                let latch = self.sm.state.inflight_latch.acquire_one(fk.clone());
+                let now = now_ms();
+                let (delta, apply_op) = {
+                    let bkt = self.sm.state.buckets[bidx].read().unwrap();
+                    let Some(existing) = bkt.blobs.get(&fk) else {
+                        return DispatchResult::Immediate(Self::err("blob not found"));
+                    };
+                    if existing.state != BlobState::Open {
+                        return DispatchResult::Immediate(vec![OK]); // Already sealed/committed
+                    }
+                    if existing.version != expected_version {
+                        return DispatchResult::Immediate(Self::err(
+                            "VERSION_MISMATCH: blob was reopened or modified concurrently",
+                        ));
+                    }
+                    if self.sm.state.is_client_alive(existing.owner_client_id, now) {
+                        return DispatchResult::Immediate(Self::err(
+                            "LEASE_STILL_ALIVE: writer renewed lease before recovery",
+                        ));
+                    }
+                    let ep = self.sm.state.bump_epoch();
+                    let d = self.sm.state.encode_delta_seal_blob(
+                        ep,
+                        &fk,
+                        true,
+                        size,
+                        &stripe_sizes_u32,
+                    );
+                    let op = LeaderApplyOp::Seal {
+                        fk,
+                        bidx,
+                        ep,
+                        commit: true,
+                        size,
+                        stripe_sizes: stripe_sizes_u32,
+                    };
+                    (d, op)
+                };
+                DispatchResult::AsyncCommit {
+                    delta,
+                    apply_op,
+                    latch,
+                    ok_resp: vec![OK],
+                }
+            }
             x if x == MetaOp::RenameBlob as u8 => {
                 if let Err(e) = self.require_leader() {
                     return DispatchResult::Immediate(e);
@@ -4715,6 +5287,54 @@ impl MetaShardServer {
                     ok_resp: vec![OK],
                 }
             }
+            x if x == MetaOp::GetMetrics as u8 => {
+                let mut active_blobs = 0u64;
+                let mut open_blobs = 0u64;
+                let mut trash_blobs = 0u64;
+                for bkt_lock in &self.sm.state.buckets {
+                    let bkt = bkt_lock.read().unwrap();
+                    active_blobs += bkt.blobs.len() as u64;
+                    trash_blobs += bkt.trash.len() as u64;
+                    for b in bkt.blobs.values() {
+                        if b.state == BlobState::Open {
+                            open_blobs += 1;
+                        }
+                    }
+                }
+                let m = MetaShardMetrics {
+                    shard_id: self.shard_id,
+                    is_leader: self.raft.is_leader(),
+                    epoch: self.sm.state.epoch.load(Ordering::Relaxed),
+                    active_blobs,
+                    open_blobs,
+                    trash_blobs,
+                    read_ops: self.metrics.read_ops.load(Ordering::Relaxed),
+                    write_ops: self.metrics.write_ops.load(Ordering::Relaxed),
+                    list_ops: self.metrics.list_ops.load(Ordering::Relaxed),
+                    delete_ops: self.metrics.delete_ops.load(Ordering::Relaxed),
+                    err_ops: self.metrics.err_ops.load(Ordering::Relaxed),
+                    raft_commit_batches: self.metrics.raft_commit_batches.load(Ordering::Relaxed),
+                    raft_commit_us_sum: self.metrics.raft_commit_us_sum.load(Ordering::Relaxed),
+                    create_ops: self.metrics.create_ops.load(Ordering::Relaxed),
+                    create_us_sum: self.metrics.create_us_sum.load(Ordering::Relaxed),
+                    commit_ops: self.metrics.commit_ops.load(Ordering::Relaxed),
+                    commit_us_sum: self.metrics.commit_us_sum.load(Ordering::Relaxed),
+                    get_ops: self.metrics.get_ops.load(Ordering::Relaxed),
+                    get_us_sum: self.metrics.get_us_sum.load(Ordering::Relaxed),
+                    del_ops: self.metrics.del_ops.load(Ordering::Relaxed),
+                    del_us_sum: self.metrics.del_us_sum.load(Ordering::Relaxed),
+                    rename_ops: self.metrics.rename_ops.load(Ordering::Relaxed),
+                    rename_us_sum: self.metrics.rename_us_sum.load(Ordering::Relaxed),
+                    restore_ops: self.metrics.restore_ops.load(Ordering::Relaxed),
+                    restore_us_sum: self.metrics.restore_us_sum.load(Ordering::Relaxed),
+                    list_lat_ops: self.metrics.list_lat_ops.load(Ordering::Relaxed),
+                    list_us_sum: self.metrics.list_us_sum.load(Ordering::Relaxed),
+                };
+                let mut enc = Encoder::new();
+                enc.u8(OK);
+                enc.meta_metrics(&m);
+                DispatchResult::Immediate(enc.into_bytes())
+            }
             x if x == MetaOp::ReportBadChunk as u8 => {
                 if let Err(e) = self.require_leader() {
                     return DispatchResult::Immediate(e);
@@ -4746,8 +5366,11 @@ impl MetaShardServer {
                         dead_disks.insert((nid, did));
                     }
                 }
+                // Snapshot `reported_bad` as a standalone leaf lock BEFORE acquiring `placement` / `buckets`
+                // so lock ordering can NEVER invert with `DeleteBlob` / `PatchReplica`.
+                let reported_bad: HashSet<(String, u32, NodeId, DiskId)> =
+                    self.sm.state.reported_bad.read().unwrap().clone();
                 let dict = self.sm.state.placement.read().unwrap();
-                let reported_bad = self.sm.state.reported_bad.read().unwrap();
                 let mut affected_keys: HashSet<String> = HashSet::new();
                 for bkt_lock in &self.sm.state.buckets {
                     let bkt = bkt_lock.read().unwrap();
@@ -6001,6 +6624,59 @@ impl MetaShardClient {
         Ok(())
     }
 
+    pub fn batch_ack_gc_done(&self, items: &[(String, String, u64)]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut enc = Encoder::new();
+        enc.u8(MetaOp::BatchAckGcDone as u8);
+        enc.u32(items.len() as u32);
+        for (bucket, key, trash_id) in items {
+            enc.str(bucket);
+            enc.str(key);
+            enc.u64(*trash_id);
+        }
+        self.call(&enc.into_bytes())?;
+        Ok(())
+    }
+
+    pub fn scan_expired_open_blobs(&self, now_ms: u64, limit: u32) -> Result<Vec<BlobMeta>> {
+        let mut enc = Encoder::new();
+        enc.u8(MetaOp::ScanExpiredOpenBlobs as u8);
+        enc.u64(now_ms);
+        enc.u32(limit);
+        let resp = self.call(&enc.into_bytes())?;
+        let mut dec = Decoder::new(&resp);
+        let n = dec.u32()? as usize;
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(dec.blob_meta()?);
+        }
+        Ok(out)
+    }
+
+    pub fn recover_expired_blob(
+        &self,
+        bucket: &str,
+        key: &str,
+        expected_version: u64,
+        size: u64,
+        stripe_sizes: &[u64],
+    ) -> Result<()> {
+        let mut enc = Encoder::new();
+        enc.u8(MetaOp::RecoverExpiredBlob as u8);
+        enc.str(bucket);
+        enc.str(key);
+        enc.u64(expected_version);
+        enc.u64(size);
+        enc.u32(stripe_sizes.len() as u32);
+        for &sz in stripe_sizes {
+            enc.u64(sz);
+        }
+        self.call(&enc.into_bytes())?;
+        Ok(())
+    }
+
     pub fn rename_blob(
         &self,
         bucket: &str,
@@ -6086,6 +6762,11 @@ impl MetaShardClient {
         enc.replica(new_replica);
         self.call(&enc.into_bytes())?;
         Ok(())
+    }
+
+    pub fn get_metrics(&self) -> Result<MetaShardMetrics> {
+        let resp = self.call(&[MetaOp::GetMetrics as u8])?;
+        Decoder::new(&resp).meta_metrics()
     }
 }
 

@@ -35,6 +35,10 @@
           <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5V12M12 12L6.5 17M12 12L17.5 17"/></svg>
           <span>集群拓扑</span>
         </button>
+        <button class="nav-item" data-view="metrics">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
+          <span>实时监控</span>
+        </button>
 
         <div class="nav-group-label">存储资源</div>
         <button class="nav-item" data-view="disks">
@@ -212,6 +216,202 @@
                 </thead>
                 <tbody id="ov-audit-tbody">
                   <tr><td colspan="5" class="empty-cell">暂无操作记录</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW: REALTIME METRICS -->
+        <section class="view" id="view-metrics">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
+            <div style="display:flex;align-items:center;gap:6px;" id="met-range-bar">
+              <span style="font-size:12px;color:var(--text-muted);margin-right:4px;">时间窗口：</span>
+              <button class="btn btn-sm btn-primary met-range-btn" data-range="2m" onclick="setMetricsRange('2m')">2 分钟</button>
+              <button class="btn btn-sm btn-secondary met-range-btn" data-range="15m" onclick="setMetricsRange('15m')">15 分钟</button>
+              <button class="btn btn-sm btn-secondary met-range-btn" data-range="1h" onclick="setMetricsRange('1h')">1 小时</button>
+              <button class="btn btn-sm btn-secondary met-range-btn" data-range="6h" onclick="setMetricsRange('6h')">6 小时</button>
+              <button class="btn btn-sm btn-secondary met-range-btn" data-range="24h" onclick="setMetricsRange('24h')">24 小时</button>
+            </div>
+            <span class="tag tag-neutral mono" id="met-history-info">历史已存 0s / 24h (落盘持久化)</span>
+          </div>
+          <div class="stat-grid">
+            <div class="stat-card">
+              <div class="stat-head">
+                <span class="stat-label">实时写吞吐 (Write QPS)</span>
+                <span class="tag tag-blue mono" id="met-del-qps">Del 0/s</span>
+              </div>
+              <div class="stat-value mono" id="met-write-qps">0</div>
+              <div class="stat-foot mono" id="met-raft-lat">Raft Commit: 0.00 ms</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-head">
+                <span class="stat-label">实时读吞吐 (Read QPS)</span>
+                <span class="tag tag-green mono" id="met-list-qps">List 0/s</span>
+              </div>
+              <div class="stat-value mono" id="met-read-qps">0</div>
+              <div class="stat-foot mono" id="met-err-qps">Errors: 0.0/s</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-head">
+                <span class="stat-label">在线 Blob / Open 态</span>
+                <span class="tag tag-neutral mono" id="met-open-blobs">Open 0</span>
+              </div>
+              <div class="stat-value mono" id="met-active-blobs">0</div>
+              <div class="stat-foot">全集群 Meta-Shard 实时汇总</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-head">
+                <span class="stat-label">回收站对象 (Trash)</span>
+                <span class="tag tag-purple mono" id="met-trash-ttl">TTL 0s</span>
+              </div>
+              <div class="stat-value mono" id="met-trash-blobs">0</div>
+              <div class="stat-foot"><a href="/metrics" target="_blank" style="color:var(--primary);text-decoration:none;">Prometheus /metrics ↗</a></div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="panel">
+              <div class="panel-header">
+                <h3 id="met-qps-title">Meta 实时 QPS 趋势 (最近 2m)</h3>
+                <span class="panel-sub mono">
+                  <span style="color:#2563eb">━ Write</span> ·
+                  <span style="color:#16a34a">━ Read</span> ·
+                  <span style="color:#9333ea">┄ Delete</span>
+                </span>
+              </div>
+              <div class="panel-body">
+                <div id="chart-qps" style="width:100%;height:200px;"></div>
+              </div>
+            </div>
+            <div class="panel">
+              <div class="panel-header">
+                <h3>Raft Group-Commit 延迟趋势 (ms)</h3>
+                <span class="panel-sub mono">3 副本共识 + NVMe FUA</span>
+              </div>
+              <div class="panel-body">
+                <div id="chart-lat" style="width:100%;height:200px;"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="panel">
+              <div class="panel-header">
+                <h3>Meta 各操作服务端延迟 (ms)</h3>
+                <span class="panel-sub mono">
+                  <span style="color:#2563eb">━ Create</span> ·
+                  <span style="color:#0891b2">━ Commit</span> ·
+                  <span style="color:#16a34a">━ Get</span> ·
+                  <span style="color:#9333ea">┄ Del</span> ·
+                  <span style="color:#ea580c">┄ Rename</span>
+                </span>
+              </div>
+              <div class="panel-body">
+                <div id="chart-meta-ops" style="width:100%;height:200px;"></div>
+              </div>
+            </div>
+            <div class="panel">
+              <div class="panel-header">
+                <h3>D-Server 数据面吞吐 (MiB/s)</h3>
+                <span class="panel-sub mono">
+                  <span style="color:#2563eb">━ Write MiB/s</span> ·
+                  <span style="color:#16a34a">━ Read MiB/s</span>
+                </span>
+              </div>
+              <div class="panel-body">
+                <div id="chart-ds-bw" style="width:100%;height:200px;"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h3>D-Server 各操作 IO 延迟趋势 (ms)</h3>
+              <span class="panel-sub mono">
+                <span style="color:#2563eb">━ Append</span> ·
+                <span style="color:#16a34a">━ Read</span> ·
+                <span style="color:#d97706">━ Sync</span> ·
+                <span style="color:#9333ea">┄ Delete</span>
+              </span>
+            </div>
+            <div class="panel-body">
+              <div id="chart-ds-lat" style="width:100%;height:190px;"></div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h3>Meta 各操作细分 QPS 与延迟</h3>
+              <span class="panel-sub">服务端真实处理耗时（含 Raft 共识 + WAL FUA）</span>
+            </div>
+            <div class="panel-body no-pad">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>CreateBlob</th>
+                    <th>CommitBlob</th>
+                    <th>GetBlob</th>
+                    <th>DeleteBlob</th>
+                    <th>RenameBlob</th>
+                    <th>RestoreTrash</th>
+                    <th>ListPrefix</th>
+                  </tr>
+                </thead>
+                <tbody id="met-ops-tbody">
+                  <tr><td colspan="7" class="empty-cell">等待采样数据...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h3>各 D-Server 节点数据面吞吐与细分 IO 延迟</h3>
+              <span class="panel-sub">uTCP 数据面实时采集 · 区分 Create / Append / Read / Seal / Sync / Delete</span>
+            </div>
+            <div class="panel-body no-pad">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>节点 / 内存</th>
+                    <th>写吞吐</th>
+                    <th>读吞吐</th>
+                    <th>Append (IOPS / 延迟)</th>
+                    <th>Read (IOPS / 延迟)</th>
+                    <th>Sync (IOPS / 延迟)</th>
+                    <th>Create / Seal</th>
+                    <th>Delete (GC)</th>
+                  </tr>
+                </thead>
+                <tbody id="met-ds-tbody">
+                  <tr><td colspan="8" class="empty-cell">等待 D-Server 采样...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h3>各 Meta-Shard 实时运行指标</h3>
+              <span class="panel-sub">每秒采样 · 原子计数器零锁开销</span>
+            </div>
+            <div class="panel-body no-pad">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Shard</th>
+                    <th>Write QPS</th>
+                    <th>Read QPS</th>
+                    <th>List QPS</th>
+                    <th>Delete QPS</th>
+                    <th>Raft Commit</th>
+                    <th>Active / Open / Trash</th>
+                    <th>累计请求 (W / R / Err)</th>
+                  </tr>
+                </thead>
+                <tbody id="met-shard-tbody">
+                  <tr><td colspan="8" class="empty-cell">等待采样数据...</td></tr>
                 </tbody>
               </table>
             </div>

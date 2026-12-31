@@ -4,9 +4,9 @@ pub const UTCP_MAGIC: u16 = 0x5554; // "UT"
 pub const UTCP_VERSION: u8 = 1;
 pub const UTCP_HEADER_LEN: usize = 32;
 
-/// Datacenter Jumbo-Frame MSS (8192B: fits 4KiB storage RPC in a single uTCP packet,
-/// and 9000B datacenter Ethernet MTU).
-pub const DEFAULT_UTCP_MSS: usize = 8192;
+/// Standard 1500-byte Ethernet MTU safe MSS (1360B + 32B uTCP + 8B UDP + 40B IPv6 = 1440B <= 1500B).
+/// Eliminates IPv4/IPv6 fragmentation and kernel ip6frag reassembly table collapse under high-QPS traffic.
+pub const DEFAULT_UTCP_MSS: usize = 1360;
 
 pub mod flags {
     pub const SYN: u8 = 0x01;
@@ -37,6 +37,14 @@ impl UtcpHeader {
     #[inline]
     pub fn encode_packet(&self, payload: &[u8]) -> Vec<u8> {
         let mut buf = Vec::with_capacity(UTCP_HEADER_LEN + payload.len());
+        self.encode_packet_into(payload, &mut buf);
+        buf
+    }
+
+    /// Zero-allocation packet encoding into a caller-owned reusable `Vec<u8>`.
+    #[inline]
+    pub fn encode_packet_into(&self, payload: &[u8], buf: &mut Vec<u8>) {
+        buf.clear();
         buf.resize(UTCP_HEADER_LEN, 0);
         buf[0..2].copy_from_slice(&UTCP_MAGIC.to_le_bytes());
         buf[2] = UTCP_VERSION;
@@ -54,7 +62,6 @@ impl UtcpHeader {
             buf.extend_from_slice(payload);
         }
         buf[28..32].copy_from_slice(&csum.to_le_bytes());
-        buf
     }
 
     #[inline]

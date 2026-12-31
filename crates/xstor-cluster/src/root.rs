@@ -40,6 +40,8 @@ enum RootOp {
     SetMetaProfile = 8,
     ScheduleMetaShard = 9,
     SetTrashTtl = 10,
+    AcquireCustodianLease = 11,
+    SplitMetaShard = 12,
 }
 
 const OK: u8 = 0;
@@ -57,7 +59,13 @@ struct RootState {
     /// Cluster-wide Trash / Recycle Bin TTL in milliseconds (`0` = immediate async GC).
     trash_ttl_ms: u64,
     disks: HashMap<(NodeId, DiskId), DiskInfo>,
+    /// Disks explicitly marked DEAD by an operator (`MarkDiskDead`); heartbeat auto-heal will NOT
+    /// revive manually fenced disks, whereas transient heartbeat timeouts auto-heal on next heartbeat!
+    manual_dead: HashSet<(NodeId, DiskId)>,
     meta_shards: HashMap<u32, MetaShardRoute>,
+    /// Active-Standby Custodian HA lease holder & expiration timestamp (ms).
+    custodian_holder: String,
+    custodian_expire_ms: u64,
 }
 
 impl RootState {
@@ -105,7 +113,10 @@ impl RootState {
             meta_storage_profile: view.meta_storage_profile,
             trash_ttl_ms: view.trash_ttl_ms,
             disks,
+            manual_dead: HashSet::new(),
             meta_shards,
+            custodian_holder: String::new(),
+            custodian_expire_ms: 0,
         })
     }
 
@@ -291,7 +302,10 @@ impl RootServer {
             meta_storage_profile: String::new(),
             trash_ttl_ms: 0,
             disks: HashMap::new(),
+            manual_dead: HashSet::new(),
             meta_shards: HashMap::new(),
+            custodian_holder: String::new(),
+            custodian_expire_ms: 0,
         };
 
         // Self-bootstrap from local disk0 crash-safe A/B snapshot slots (ChunkId 0 / 1).
@@ -312,18 +326,37 @@ impl RootServer {
         let raft = RaftGroup::new(listen_addr.clone(), peers, sm.clone(), Arc::clone(&stop));
 
         // Heartbeat watchdog: on the Root Leader, automatically mark any disk DEAD if its
-        // D-Server stops heartbeating for > 6 seconds (e.g. process crash / kill -9).
+        // D-Server stops heartbeating for > 10 seconds (e.g. process crash / kill -9).
+        // CRITICAL: On Follower -> Leader promotion, reset `last_heartbeat_ms = now` for all
+        // alive disks (Leader Election Grace Period) because normal heartbeats only update
+        // the active Leader's RAM and are not replicated to Followers on every tick!
         {
             let wd_sm = Arc::clone(&sm);
             let wd_raft = Arc::clone(&raft);
             let wd_stop = Arc::clone(&stop);
             thread::spawn(move || {
+                let mut was_leader = false;
                 while !wd_stop.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_secs(1));
-                    if !wd_raft.is_leader() {
+                    let is_leader = wd_raft.is_leader();
+                    if !is_leader {
+                        was_leader = false;
                         continue;
                     }
                     let now = now_ms();
+                    if !was_leader {
+                        was_leader = true;
+                        // Freshly elected Root Leader: grant a full heartbeat grace window
+                        // to all currently alive disks so stale Follower timestamps NEVER
+                        // trigger a false-positive cluster-wide DEAD storm!
+                        let mut st = wd_sm.state.write().unwrap();
+                        for d in st.disks.values_mut() {
+                            if d.alive {
+                                d.last_heartbeat_ms = now;
+                            }
+                        }
+                        continue;
+                    }
                     let mut changed = false;
                     {
                         let mut st = wd_sm.state.write().unwrap();
@@ -331,7 +364,7 @@ impl RootServer {
                         for (&key, d) in st.disks.iter_mut() {
                             if d.alive
                                 && d.last_heartbeat_ms > 0
-                                && now.saturating_sub(d.last_heartbeat_ms) > 6_000
+                                && now.saturating_sub(d.last_heartbeat_ms) > 10_000
                             {
                                 d.alive = false;
                                 newly_dead.insert(key);
@@ -497,8 +530,12 @@ impl RootServer {
         let mut dec = Decoder::new(&req[1..]);
 
         match op {
-            // Read-only cluster view can be served by ANY Root replica (with latest known leader).
+            // Serve ClusterView from the active Root Leader so callers & Ops Console always
+            // observe fresh `last_heartbeat_ms` and `free_bytes` (RootClient redirects automatically).
             x if x == RootOp::GetClusterView as u8 => {
+                if let Err(e) = self.require_leader() {
+                    return e;
+                }
                 let mut view = self.sm.state.read().unwrap().to_view();
                 if let Some(l) = self.raft.leader_addr() {
                     view.root_leader = l;
@@ -520,17 +557,20 @@ impl RootServer {
                 let should_rep = {
                     let mut st = self.sm.state.write().unwrap();
                     let key = (info.node_id, info.disk_id);
-                    if let Some(prev) = st.disks.get(&key) {
-                        if !prev.alive {
-                            info.alive = false;
-                        }
+                    let is_manual_dead = st.manual_dead.contains(&key);
+                    let was_dead = st.disks.get(&key).map(|p| !p.alive).unwrap_or(false);
+                    if is_manual_dead {
+                        info.alive = false;
+                    } else {
+                        info.alive = true;
                     }
                     let is_new = !st.disks.contains_key(&key);
+                    let revived = was_dead && info.alive;
                     st.disks.insert(key, info);
-                    if is_new {
+                    if is_new || revived {
                         st.epoch += 1;
                     }
-                    is_new
+                    is_new || revived
                 };
                 if should_rep {
                     if let Err(e) = self.persist_and_replicate() {
@@ -572,6 +612,7 @@ impl RootServer {
                     let mut st = self.sm.state.write().unwrap();
                     if let Some(d) = st.disks.get_mut(&(node_id, disk_id)) {
                         d.alive = false;
+                        st.manual_dead.insert((node_id, disk_id));
                         st.epoch += 1;
                     } else {
                         return Self::err(&format!("disk ({}, {}) not found", node_id, disk_id));
@@ -815,6 +856,101 @@ impl RootServer {
                 }
                 vec![OK]
             }
+            x if x == RootOp::AcquireCustodianLease as u8 => {
+                if let Err(e) = self.require_leader() {
+                    return e;
+                }
+                let (Ok(holder_id), Ok(ttl_ms)) = (dec.str(), dec.u64()) else {
+                    return Self::err("bad AcquireCustodianLease args");
+                };
+                let now = now_ms();
+                let ttl = ttl_ms.clamp(1_000, 60_000);
+                let (is_leader, cur_holder) = {
+                    let mut st = self.sm.state.write().unwrap();
+                    if st.custodian_holder.is_empty()
+                        || st.custodian_holder == holder_id
+                        || now >= st.custodian_expire_ms
+                    {
+                        st.custodian_holder = holder_id.clone();
+                        st.custodian_expire_ms = now.saturating_add(ttl);
+                        (true, holder_id)
+                    } else {
+                        (false, st.custodian_holder.clone())
+                    }
+                };
+                let mut enc = Encoder::new();
+                enc.u8(OK);
+                enc.bool(is_leader);
+                enc.str(&cur_holder);
+                enc.into_bytes()
+            }
+            x if x == RootOp::SplitMetaShard as u8 => {
+                if let Err(e) = self.require_leader() {
+                    return e;
+                }
+                let (Ok(old_shard_id), Ok(new_shard_id), Ok(split_key), Ok(replicas), Ok(base_port)) =
+                    (dec.u32(), dec.u32(), dec.str(), dec.u32(), dec.u32())
+                else {
+                    return Self::err("bad SplitMetaShard args");
+                };
+                if split_key.is_empty() {
+                    return Self::err("split_key must not be empty");
+                }
+                let bp = if base_port == 0 { 19010u16 } else { base_port as u16 };
+                let (old_route, new_route) = {
+                    let mut st = self.sm.state.write().unwrap();
+                    if st.meta_shards.contains_key(&new_shard_id) {
+                        return Self::err(&format!("new_shard_id {} already exists", new_shard_id));
+                    }
+                    let Some(old) = st.meta_shards.get(&old_shard_id).cloned() else {
+                        return Self::err(&format!("old_shard_id {} not found", old_shard_id));
+                    };
+                    if split_key.as_str() <= old.start_key.as_str()
+                        || (!old.end_key.is_empty() && split_key.as_str() >= old.end_key.as_str())
+                    {
+                        return Self::err(&format!(
+                            "split_key '{}' outside shard {} range ['{}', '{}')",
+                            split_key, old_shard_id, old.start_key, old.end_key
+                        ));
+                    }
+                    let (_, placements) = match st.pick_meta_placements(
+                        new_shard_id,
+                        replicas.max(1) as usize,
+                        &HashSet::new(),
+                        bp,
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => return Self::err(&e.to_string()),
+                    };
+                    let peer_addrs: Vec<String> =
+                        placements.iter().map(|p| p.raft_addr.clone()).collect();
+                    let leader_addr = peer_addrs.first().cloned().unwrap_or_default();
+                    let new_r = MetaShardRoute {
+                        shard_id: new_shard_id,
+                        start_key: split_key.clone(),
+                        end_key: old.end_key.clone(),
+                        leader_addr,
+                        peer_addrs,
+                        placements,
+                        epoch: 1,
+                    };
+                    let mut updated_old = old;
+                    updated_old.end_key = split_key;
+                    updated_old.epoch += 1;
+                    st.meta_shards.insert(old_shard_id, updated_old.clone());
+                    st.meta_shards.insert(new_shard_id, new_r.clone());
+                    st.epoch += 1;
+                    (updated_old, new_r)
+                };
+                if let Err(e) = self.persist_and_replicate() {
+                    return e;
+                }
+                let mut enc = Encoder::new();
+                enc.u8(OK);
+                enc.meta_route(&old_route);
+                enc.meta_route(&new_route);
+                enc.into_bytes()
+            }
             _ => Self::err("unknown RootOp"),
         }
     }
@@ -1013,5 +1149,39 @@ impl RootClient {
     pub fn next_chunk_id(&self) -> Result<ChunkId> {
         let resp = self.call(&[RootOp::NextChunkId as u8])?;
         Decoder::new(&resp).u64()
+    }
+
+    /// Active-Standby HA lease acquisition for `Custodian` processes.
+    /// Returns `(is_active_leader, current_leader_holder_id)`.
+    pub fn acquire_custodian_lease(&self, holder_id: &str, ttl_ms: u64) -> Result<(bool, String)> {
+        let mut enc = Encoder::new();
+        enc.u8(RootOp::AcquireCustodianLease as u8);
+        enc.str(holder_id);
+        enc.u64(ttl_ms);
+        let resp = self.call(&enc.into_bytes())?;
+        let mut dec = Decoder::new(&resp);
+        Ok((dec.bool()?, dec.str()?))
+    }
+
+    /// Online dynamic Meta-Shard Split: splits `old_shard_id` `[start, end)` at `split_key` into
+    /// `[start, split_key)` (old) + `[split_key, end)` (`new_shard_id`), scheduled via Root Raft!
+    pub fn split_meta_shard(
+        &self,
+        old_shard_id: u32,
+        new_shard_id: u32,
+        split_key: &str,
+        replicas: u32,
+        base_port: u16,
+    ) -> Result<(MetaShardRoute, MetaShardRoute)> {
+        let mut enc = Encoder::new();
+        enc.u8(RootOp::SplitMetaShard as u8);
+        enc.u32(old_shard_id);
+        enc.u32(new_shard_id);
+        enc.str(split_key);
+        enc.u32(replicas);
+        enc.u32(base_port as u32);
+        let resp = self.call(&enc.into_bytes())?;
+        let mut dec = Decoder::new(&resp);
+        Ok((dec.meta_route()?, dec.meta_route()?))
     }
 }

@@ -494,6 +494,11 @@ impl<T: Copy> SpscRing<T> {
     }
 
     #[inline]
+    fn is_empty(&self) -> bool {
+        self.tail.load(Ordering::Acquire) == self.head.load(Ordering::Acquire)
+    }
+
+    #[inline]
     fn pop_batch(&self, out: &mut Vec<T>, max_n: usize) -> usize {
         let head = self.head.load(Ordering::Relaxed);
         let tail = self.tail.load(Ordering::Acquire);
@@ -514,10 +519,22 @@ struct SpdkQpair {
     sq: Arc<SpscRing<NvmeSqe>>,
     submit_lock: std::sync::Mutex<()>,
     stop: Arc<AtomicBool>,
+    sleeping: Arc<AtomicBool>,
+    park_mu: Arc<std::sync::Mutex<()>>,
+    park_cv: Arc<std::sync::Condvar>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl SpdkQpair {
+    #[inline]
+    fn wake_if_sleeping(&self) {
+        if self.sleeping.load(Ordering::Acquire) {
+            let _g = self.park_mu.lock().unwrap();
+            self.sleeping.store(false, Ordering::Release);
+            self.park_cv.notify_one();
+        }
+    }
+
     fn new(fd: i32, qd: usize, busy_poll: bool) -> Self {
         let cap = qd.next_power_of_two().max(256);
         let empty = NvmeSqe {
@@ -531,9 +548,15 @@ impl SpdkQpair {
         };
         let sq = Arc::new(SpscRing::new(cap, empty));
         let stop = Arc::new(AtomicBool::new(false));
+        let sleeping = Arc::new(AtomicBool::new(false));
+        let park_mu = Arc::new(std::sync::Mutex::new(()));
+        let park_cv = Arc::new(std::sync::Condvar::new());
 
         let sq_clone = Arc::clone(&sq);
         let stop_clone = Arc::clone(&stop);
+        let sleeping_clone = Arc::clone(&sleeping);
+        let park_mu_clone = Arc::clone(&park_mu);
+        let park_cv_clone = Arc::clone(&park_cv);
 
         let worker = thread::Builder::new()
             .name("spdk-nvme-qpair".into())
@@ -548,22 +571,28 @@ impl SpdkQpair {
 
                 let mut batch: Vec<NvmeSqe> = Vec::with_capacity(64);
                 let mut idle_spins: u32 = 0;
+                // Hybrid adaptive polling: spin hot for ~20us (zero wakeup latency under burst),
+                // then park on Condvar when idle (0% wasted CPU cores!).
+                let spin_limit: u32 = if busy_poll { 2048 } else { 256 };
 
                 while !stop_clone.load(Ordering::Relaxed) {
                     batch.clear();
                     let n = sq_clone.pop_batch(&mut batch, 64);
                     if n == 0 {
-                        if busy_poll {
+                        idle_spins = idle_spins.saturating_add(1);
+                        if idle_spins < spin_limit {
                             std::hint::spin_loop();
+                        } else if idle_spins < spin_limit + 64 {
+                            thread::yield_now();
                         } else {
-                            idle_spins = idle_spins.saturating_add(1);
-                            if idle_spins < 256 {
-                                std::hint::spin_loop();
-                            } else if idle_spins < 1024 {
-                                thread::yield_now();
-                            } else {
-                                thread::sleep(std::time::Duration::from_micros(20));
+                            let g = park_mu_clone.lock().unwrap();
+                            sleeping_clone.store(true, Ordering::SeqCst);
+                            if sq_clone.is_empty() && !stop_clone.load(Ordering::Acquire) {
+                                let _ = park_cv_clone
+                                    .wait_timeout(g, std::time::Duration::from_millis(2));
                             }
+                            sleeping_clone.store(false, Ordering::Release);
+                            idle_spins = 0;
                         }
                         continue;
                     }
@@ -714,6 +743,9 @@ impl SpdkQpair {
             sq,
             submit_lock: std::sync::Mutex::new(()),
             stop,
+            sleeping,
+            park_mu,
+            park_cv,
             worker: Some(worker),
         }
     }
@@ -722,14 +754,90 @@ impl SpdkQpair {
 impl Drop for SpdkQpair {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.wake_if_sleeping();
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
     }
 }
 
-/// SPDK Poll-Mode NVMe Backend with dedicated per-shard NVMe Queue Pairs.
+static NEXT_SPDK_DEV_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct SpdkTlRing {
+    ring: IoUring,
+    fixed_fd: bool,
+}
+
+impl SpdkTlRing {
+    fn new(fd: i32) -> Option<Self> {
+        let ring = IoUring::new(16).ok()?;
+        let fixed_fd = ring.submitter().register_files(&[fd]).is_ok();
+        Some(Self { ring, fixed_fd })
+    }
+
+    #[inline]
+    fn submit_one(&mut self, fd: i32, kind: IoOpKind, offset: u64, buf_ptr: *mut u8, len: usize) -> Result<i32> {
+        const RWF_DSYNC: i32 = 0x0000_0002;
+        let sqe = if self.fixed_fd {
+            match kind {
+                IoOpKind::Read => opcode::Read::new(types::Fixed(0), buf_ptr, len as u32)
+                    .offset(offset as _)
+                    .build()
+                    .user_data(1),
+                IoOpKind::Write => opcode::Write::new(types::Fixed(0), buf_ptr as *const u8, len as u32)
+                    .offset(offset as _)
+                    .build()
+                    .user_data(1),
+                IoOpKind::WriteSync => opcode::Write::new(types::Fixed(0), buf_ptr as *const u8, len as u32)
+                    .offset(offset as _)
+                    .rw_flags(RWF_DSYNC)
+                    .build()
+                    .user_data(1),
+            }
+        } else {
+            match kind {
+                IoOpKind::Read => opcode::Read::new(types::Fd(fd), buf_ptr, len as u32)
+                    .offset(offset as _)
+                    .build()
+                    .user_data(1),
+                IoOpKind::Write => opcode::Write::new(types::Fd(fd), buf_ptr as *const u8, len as u32)
+                    .offset(offset as _)
+                    .build()
+                    .user_data(1),
+                IoOpKind::WriteSync => opcode::Write::new(types::Fd(fd), buf_ptr as *const u8, len as u32)
+                    .offset(offset as _)
+                    .rw_flags(RWF_DSYNC)
+                    .build()
+                    .user_data(1),
+            }
+        };
+        unsafe {
+            self.ring.submission().push(&sqe).map_err(|_| {
+                xstor_core::XstorError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "spdk tl io_uring SQ full",
+                ))
+            })?;
+        }
+        self.ring.submit_and_wait(1)?;
+        let cqe = self.ring.completion().next().ok_or_else(|| {
+            xstor_core::XstorError::Io(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "spdk tl io_uring missing CQE",
+            ))
+        })?;
+        Ok(cqe.result())
+    }
+}
+
+thread_local! {
+    static SPDK_TL_URING: std::cell::RefCell<std::collections::HashMap<u64, Option<SpdkTlRing>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// SPDK Poll-Mode NVMe Backend with dedicated per-shard NVMe Queue Pairs + lock-free thread-local rings.
 pub struct SpdkBackend {
+    dev_id: u64,
     fd: i32,
     capacity: u64,
     is_direct: bool,
@@ -752,10 +860,25 @@ impl SpdkBackend {
         }
 
         Ok(Self {
+            dev_id: NEXT_SPDK_DEV_ID.fetch_add(1, Ordering::Relaxed),
             fd,
             capacity,
             is_direct,
             qpairs,
+        })
+    }
+
+    #[inline]
+    fn submit_one_tl(&self, kind: IoOpKind, offset: u64, buf_ptr: *mut u8, len: usize) -> Option<Result<i32>> {
+        SPDK_TL_URING.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if map.len() > 64 && !map.contains_key(&self.dev_id) {
+                map.clear();
+            }
+            let entry = map
+                .entry(self.dev_id)
+                .or_insert_with(|| SpdkTlRing::new(self.fd));
+            entry.as_mut().map(|tl| tl.submit_one(self.fd, kind, offset, buf_ptr, len))
         })
     }
 }
@@ -785,35 +908,43 @@ impl BlockDevice for SpdkBackend {
     fn read_at_shard(&self, shard_id: usize, offset: u64, buf: &mut [u8]) -> Result<usize> {
         debug_assert_eq!(offset as usize % BLOCK_SIZE, 0);
         debug_assert_eq!(buf.len() % BLOCK_SIZE, 0);
-        let op = IoBatchOp {
-            user_data: 1,
-            kind: IoOpKind::Read,
-            offset,
-            buf_ptr: buf.as_mut_ptr(),
-            len: buf.len(),
+        let rc = if let Some(res) = self.submit_one_tl(IoOpKind::Read, offset, buf.as_mut_ptr(), buf.len()) {
+            res?
+        } else {
+            let op = IoBatchOp {
+                user_data: 1,
+                kind: IoOpKind::Read,
+                offset,
+                buf_ptr: buf.as_mut_ptr(),
+                len: buf.len(),
+            };
+            self.submit_batch_shard(shard_id, &[op])?[0].result
         };
-        let cpls = self.submit_batch_shard(shard_id, &[op])?;
-        if cpls[0].result < 0 {
-            return Err(std::io::Error::from_raw_os_error(-cpls[0].result).into());
+        if rc < 0 {
+            return Err(std::io::Error::from_raw_os_error(-rc).into());
         }
-        Ok(cpls[0].result as usize)
+        Ok(rc as usize)
     }
 
     fn write_at_shard(&self, shard_id: usize, offset: u64, buf: &[u8]) -> Result<usize> {
         debug_assert_eq!(offset as usize % BLOCK_SIZE, 0);
         debug_assert_eq!(buf.len() % BLOCK_SIZE, 0);
-        let op = IoBatchOp {
-            user_data: 1,
-            kind: IoOpKind::Write,
-            offset,
-            buf_ptr: buf.as_ptr() as *mut u8,
-            len: buf.len(),
+        let rc = if let Some(res) = self.submit_one_tl(IoOpKind::Write, offset, buf.as_ptr() as *mut u8, buf.len()) {
+            res?
+        } else {
+            let op = IoBatchOp {
+                user_data: 1,
+                kind: IoOpKind::Write,
+                offset,
+                buf_ptr: buf.as_ptr() as *mut u8,
+                len: buf.len(),
+            };
+            self.submit_batch_shard(shard_id, &[op])?[0].result
         };
-        let cpls = self.submit_batch_shard(shard_id, &[op])?;
-        if cpls[0].result < 0 {
-            return Err(std::io::Error::from_raw_os_error(-cpls[0].result).into());
+        if rc < 0 {
+            return Err(std::io::Error::from_raw_os_error(-rc).into());
         }
-        Ok(cpls[0].result as usize)
+        Ok(rc as usize)
     }
 
     fn submit_batch_shard(&self, shard_id: usize, ops: &[IoBatchOp]) -> Result<Vec<IoCompletion>> {
@@ -856,13 +987,20 @@ impl BlockDevice for SpdkBackend {
                     std::hint::spin_loop();
                 } else {
                     pushed += n;
+                    qp.wake_if_sleeping();
                 }
             }
         }
 
-        // Poll-mode completion wait.
+        // Hybrid completion wait (spin fast, then yield to avoid burning CPU on slow NVMe IOs).
+        let mut wait_spins = 0u32;
         while done.load(Ordering::Acquire) < ops.len() {
-            std::hint::spin_loop();
+            wait_spins = wait_spins.saturating_add(1);
+            if wait_spins < 256 {
+                std::hint::spin_loop();
+            } else {
+                thread::yield_now();
+            }
         }
 
         Ok(cpls)
@@ -921,13 +1059,20 @@ impl BlockDevice for SpdkBackend {
                         std::hint::spin_loop();
                     } else {
                         p += n;
+                        qp.wake_if_sleeping();
                     }
                 }
                 next += take;
             }
         }
+        let mut wait_spins = 0u32;
         while done.load(Ordering::Acquire) < ops.len() {
-            std::hint::spin_loop();
+            wait_spins = wait_spins.saturating_add(1);
+            if wait_spins < 256 {
+                std::hint::spin_loop();
+            } else {
+                thread::yield_now();
+            }
         }
         let mut total = 0usize;
         for cpl in cpls {
@@ -940,15 +1085,18 @@ impl BlockDevice for SpdkBackend {
     }
 
     fn write_at_sync_shard(&self, shard_id: usize, offset: u64, buf: &[u8]) -> Result<usize> {
-        let op = IoBatchOp {
-            user_data: 1,
-            kind: IoOpKind::WriteSync,
-            offset,
-            buf_ptr: buf.as_ptr() as *mut u8,
-            len: buf.len(),
+        let rc = if let Some(res) = self.submit_one_tl(IoOpKind::WriteSync, offset, buf.as_ptr() as *mut u8, buf.len()) {
+            res?
+        } else {
+            let op = IoBatchOp {
+                user_data: 1,
+                kind: IoOpKind::WriteSync,
+                offset,
+                buf_ptr: buf.as_ptr() as *mut u8,
+                len: buf.len(),
+            };
+            self.submit_batch_shard(shard_id, &[op])?[0].result
         };
-        let cpls = self.submit_batch_shard(shard_id, &[op])?;
-        let rc = cpls[0].result;
         if rc >= 0 {
             return Ok(rc as usize);
         }

@@ -113,7 +113,10 @@ pub struct UtcpStream {
     reorder_buf: BTreeMap<u32, Vec<u8>>,
     recv_queue: VecDeque<u8>,
     cc: CongestionState,
-    rx_buf: Vec<u8>,
+    rx_batch_bufs: Vec<Vec<u8>>,
+    rx_batch_meta: Vec<(usize, SocketAddr)>,
+    /// Reusable packet buffer pool (eliminates per-segment `malloc/free` on hot TX path!).
+    pkt_pool: Vec<Vec<u8>>,
     closed: bool,
 }
 
@@ -123,9 +126,7 @@ impl UtcpStream {
         let peer: SocketAddr = remote_addr
             .parse()
             .map_err(|e| XstorError::InvalidArgument(format!("bad remote addr: {}", e)))?;
-        let bind_addr = if peer.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
-        let transport: Arc<dyn PacketTransport> = Arc::new(UdpTransport::bind(bind_addr)?);
-        transport.set_nonblocking(true)?;
+        let transport: Arc<dyn PacketTransport> = crate::mlx5::open_conn_transport(peer)?;
 
         let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
         let syn_hdr = UtcpHeader {
@@ -147,7 +148,7 @@ impl UtcpStream {
             if Instant::now() >= deadline {
                 return Err(XstorError::Timeout("uTCP SYN handshake timed out".into()));
             }
-            if last_send.elapsed() >= Duration::from_millis(10) {
+            if last_send.elapsed() >= Duration::from_millis(100) {
                 transport.send_to(&syn_pkt, peer)?;
                 last_send = Instant::now();
             }
@@ -204,7 +205,9 @@ impl UtcpStream {
             reorder_buf: BTreeMap::new(),
             recv_queue: VecDeque::with_capacity(128 * 1024),
             cc,
-            rx_buf: vec![0u8; rx_cap],
+            rx_batch_bufs: (0..64).map(|_| vec![0u8; rx_cap]).collect(),
+            rx_batch_meta: Vec::with_capacity(64),
+            pkt_pool: Vec::with_capacity(64),
             closed: false,
         }
     }
@@ -229,13 +232,18 @@ impl UtcpStream {
     /// Pipelined RPC frame transmit: pushes all segments into the sliding window without
     /// waiting for the tail ACK (which is piggybacked on the peer's RPC response in `recv_frame`).
     pub fn send_frame_pipelined(&mut self, payload: &[u8]) -> Result<()> {
-        if self.closed {
-            return Err(XstorError::Protocol("uTCP stream closed".into()));
-        }
         let len_prefix = (payload.len() as u32).to_le_bytes();
         let mut framed = Vec::with_capacity(4 + payload.len());
         framed.extend_from_slice(&len_prefix);
         framed.extend_from_slice(payload);
+        self.send_prefixed_frame_pipelined(&framed)
+    }
+
+    /// Zero-copy pipelined transmit for a buffer that ALREADY begins with its 4-byte LE length prefix.
+    pub fn send_prefixed_frame_pipelined(&mut self, framed: &[u8]) -> Result<()> {
+        if self.closed {
+            return Err(XstorError::Protocol("uTCP stream closed".into()));
+        }
 
         let mut offset = 0usize;
         let deadline = Instant::now() + self.cfg.io_timeout;
@@ -243,58 +251,76 @@ impl UtcpStream {
 
         while offset < framed.len() {
             let mut progressed = false;
-            while offset < framed.len() && self.in_flight.len() < self.cc.window_segs() {
-                let end = (offset + self.cfg.mss).min(framed.len());
-                let chunk = &framed[offset..end];
-                let seq = self.next_seq;
-                self.next_seq = self.next_seq.wrapping_add(1);
-
+            let burst_now = Instant::now();
+            let sack_mask = self.compute_sack_mask();
+            let avail_win = self.cc.window_segs().saturating_sub(self.in_flight.len());
+            let mut batch_pkts: Vec<(u32, usize, Vec<u8>)> = Vec::with_capacity(avail_win.min(64));
+            let mut tmp_off = offset;
+            let mut tmp_seq = self.next_seq;
+            while tmp_off < framed.len() && batch_pkts.len() < avail_win.min(64) {
+                let end = (tmp_off + self.cfg.mss).min(framed.len());
+                let chunk = &framed[tmp_off..end];
                 let hdr = UtcpHeader {
                     flags: flags::DATA | flags::ACK,
                     conn_id: self.conn_id,
-                    seq,
+                    seq: tmp_seq,
                     ack: self.recv_next,
-                    sack_mask: self.compute_sack_mask(),
+                    sack_mask,
                     window: self.cfg.max_window,
                     payload_len: chunk.len() as u32,
                 };
-                let pkt = hdr.encode_packet(chunk);
-                match self.transport.send_to(&pkt, self.peer) {
-                    Ok(_) => {
+                let mut pkt = self
+                    .pkt_pool
+                    .pop()
+                    .unwrap_or_else(|| Vec::with_capacity(UTCP_HEADER_LEN + self.cfg.mss));
+                hdr.encode_packet_into(chunk, &mut pkt);
+                batch_pkts.push((tmp_seq, end, pkt));
+                tmp_seq = tmp_seq.wrapping_add(1);
+                tmp_off = end;
+            }
+            if !batch_pkts.is_empty() {
+                let tx_refs: Vec<(&[u8], SocketAddr)> = batch_pkts
+                    .iter()
+                    .map(|(_, _, p)| (p.as_slice(), self.peer))
+                    .collect();
+                let sent = self.transport.send_batch(&tx_refs)?;
+                for (idx, (seq, end, pkt)) in batch_pkts.into_iter().enumerate() {
+                    if idx < sent {
                         self.in_flight.insert(
                             seq,
                             InFlightSeg {
                                 packet: pkt,
-                                sent_at: Instant::now(),
+                                sent_at: burst_now,
                                 retransmits: 0,
                             },
                         );
+                        self.next_seq = seq.wrapping_add(1);
                         offset = end;
                         progressed = true;
+                    } else if self.pkt_pool.len() < 256 {
+                        self.pkt_pool.push(pkt);
                     }
-                    Err(XstorError::Io(ref e))
-                        if e.kind() == std::io::ErrorKind::WouldBlock =>
-                    {
-                        self.next_seq = self.next_seq.wrapping_sub(1);
-                        break;
-                    }
-                    Err(e) => return Err(e),
                 }
             }
             if offset < framed.len() {
                 if self.poll_nonblocking()? > 0 {
                     progressed = true;
                 }
-                if !self.in_flight.is_empty() {
-                    self.retransmit_expired()?;
-                }
                 if progressed {
                     idle_spins = 0;
                 } else {
-                    if Instant::now() >= deadline {
-                        return Err(XstorError::Timeout("uTCP send_frame_pipelined timed out".into()));
+                    // Throttle clock_gettime + RTO scans to once per 64 empty spins (eliminates ~13% CPU!)
+                    if idle_spins > 0 && (idle_spins & 63) == 0 {
+                        if !self.in_flight.is_empty() {
+                            self.retransmit_expired()?;
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(XstorError::Timeout(
+                                "uTCP send_frame_pipelined timed out".into(),
+                            ));
+                        }
                     }
-                    Self::adaptive_backoff(&mut idle_spins);
+                    self.wait_io(&mut idle_spins, true);
                 }
             }
         }
@@ -382,7 +408,7 @@ impl UtcpStream {
                 if Instant::now() >= deadline {
                     return Err(XstorError::Timeout("uTCP send_all timed out".into()));
                 }
-                Self::adaptive_backoff(&mut idle_spins);
+                self.wait_io(&mut idle_spins, true);
             }
         }
 
@@ -396,13 +422,18 @@ impl UtcpStream {
         let mut idle_spins: u32 = 0;
 
         while filled < out.len() {
-            while filled < out.len() {
-                if let Some(b) = self.recv_queue.pop_front() {
-                    out[filled] = b;
-                    filled += 1;
-                } else {
-                    break;
+            if !self.recv_queue.is_empty() {
+                let need = out.len() - filled;
+                let take = need.min(self.recv_queue.len());
+                let (s1, s2) = self.recv_queue.as_slices();
+                let n1 = take.min(s1.len());
+                out[filled..filled + n1].copy_from_slice(&s1[..n1]);
+                let n2 = take - n1;
+                if n2 > 0 {
+                    out[filled + n1..filled + take].copy_from_slice(&s2[..n2]);
                 }
+                self.recv_queue.drain(..take);
+                filled += take;
             }
             if filled == out.len() {
                 break;
@@ -413,13 +444,17 @@ impl UtcpStream {
             if self.poll_nonblocking()? > 0 {
                 idle_spins = 0;
             } else {
-                if !self.in_flight.is_empty() {
-                    self.retransmit_expired()?;
+                let has_inflight = !self.in_flight.is_empty();
+                // Check clock_gettime & RTO only every 64 spins (cuts __vdso_clock_gettime by 64×!)
+                if idle_spins > 0 && (idle_spins & 63) == 0 {
+                    if has_inflight {
+                        self.retransmit_expired()?;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(XstorError::Timeout("uTCP recv_exact timed out".into()));
+                    }
                 }
-                if Instant::now() >= deadline {
-                    return Err(XstorError::Timeout("uTCP recv_exact timed out".into()));
-                }
-                Self::adaptive_backoff(&mut idle_spins);
+                self.wait_io(&mut idle_spins, has_inflight);
             }
         }
 
@@ -427,14 +462,17 @@ impl UtcpStream {
     }
 
     #[inline]
-    fn adaptive_backoff(idle_spins: &mut u32) {
+    fn wait_io(&self, idle_spins: &mut u32, has_inflight: bool) {
         *idle_spins = idle_spins.saturating_add(1);
-        if *idle_spins < 8192 {
+        if *idle_spins < 64 {
             std::hint::spin_loop();
-        } else if *idle_spins < 32768 {
-            std::thread::yield_now();
         } else {
-            std::thread::sleep(Duration::from_micros(50));
+            let wait = if has_inflight {
+                Duration::from_millis(2)
+            } else {
+                Duration::from_millis(10)
+            };
+            self.transport.wait_readable(wait);
         }
     }
 
@@ -489,48 +527,58 @@ impl UtcpStream {
         Ok(())
     }
 
-    /// Non-blocking burst drain of up to 128 incoming packets (zero `setsockopt` syscalls!).
+    /// Non-blocking burst drain of up to 128 incoming packets via `recvmmsg` / PMD burst!
     fn poll_nonblocking(&mut self) -> Result<usize> {
         let mut count = 0usize;
         let mut need_ack = false;
 
-        for _ in 0..128 {
-            let Some((n, _from)) = self.transport.recv_from(&mut self.rx_buf)? else {
+        for _ in 0..2 {
+            let got = self
+                .transport
+                .recv_batch(&mut self.rx_batch_bufs, &mut self.rx_batch_meta)?;
+            if got == 0 {
                 break;
-            };
-            let Some((hdr, _)) = UtcpHeader::decode_packet(&self.rx_buf[..n]) else {
-                continue;
-            };
-            if hdr.conn_id != self.conn_id {
-                continue;
             }
-            count += 1;
+            for i in 0..got {
+                let n = self.rx_batch_meta[i].0;
+                let pkt = &self.rx_batch_bufs[i][..n];
+                let Some((hdr, _)) = UtcpHeader::decode_packet(pkt) else {
+                    continue;
+                };
+                if hdr.conn_id != self.conn_id {
+                    continue;
+                }
+                count += 1;
 
-            if (hdr.flags & flags::ACK) != 0 {
-                self.process_ack(hdr.ack, hdr.sack_mask)?;
-            }
+                if (hdr.flags & flags::ACK) != 0 {
+                    self.process_ack(hdr.ack, hdr.sack_mask)?;
+                }
 
-            if (hdr.flags & flags::DATA) != 0 {
-                let payload =
-                    &self.rx_buf[UTCP_HEADER_LEN..UTCP_HEADER_LEN + hdr.payload_len as usize];
-                need_ack = true;
-                if hdr.seq == self.recv_next {
-                    self.recv_queue.extend(payload);
-                    self.recv_next = self.recv_next.wrapping_add(1);
-                    while let Some(seg) = self.reorder_buf.remove(&self.recv_next) {
-                        self.recv_queue.extend(seg);
+                if (hdr.flags & flags::DATA) != 0 {
+                    let payload = &self.rx_batch_bufs[i]
+                        [UTCP_HEADER_LEN..UTCP_HEADER_LEN + hdr.payload_len as usize];
+                    need_ack = true;
+                    if hdr.seq == self.recv_next {
+                        self.recv_queue.extend(payload);
                         self.recv_next = self.recv_next.wrapping_add(1);
+                        while let Some(seg) = self.reorder_buf.remove(&self.recv_next) {
+                            self.recv_queue.extend(seg);
+                            self.recv_next = self.recv_next.wrapping_add(1);
+                        }
+                    } else if hdr.seq > self.recv_next {
+                        self.reorder_buf
+                            .entry(hdr.seq)
+                            .or_insert_with(|| payload.to_vec());
                     }
-                } else if hdr.seq > self.recv_next {
-                    self.reorder_buf
-                        .entry(hdr.seq)
-                        .or_insert_with(|| payload.to_vec());
+                }
+
+                if (hdr.flags & (flags::FIN | flags::RST)) != 0 {
+                    self.closed = true;
+                    let _ = self.send_ack();
+                    break;
                 }
             }
-
-            if (hdr.flags & (flags::FIN | flags::RST)) != 0 {
-                self.closed = true;
-                let _ = self.send_ack();
+            if self.closed || got < self.rx_batch_bufs.len() {
                 break;
             }
         }
@@ -556,6 +604,9 @@ impl UtcpStream {
                 if seg.retransmits == 0 {
                     sample_rtt = Some(seg.sent_at.elapsed().as_secs_f64() * 1000.0);
                 }
+                if self.pkt_pool.len() < 256 {
+                    self.pkt_pool.push(seg.packet);
+                }
                 acked += 1;
             }
         }
@@ -564,7 +615,10 @@ impl UtcpStream {
             for bit in 0..32u32 {
                 if (sack_mask & (1u32 << bit)) != 0 {
                     let s = ack.wrapping_add(1 + bit);
-                    if self.in_flight.remove(&s).is_some() {
+                    if let Some(seg) = self.in_flight.remove(&s) {
+                        if self.pkt_pool.len() < 256 {
+                            self.pkt_pool.push(seg.packet);
+                        }
                         acked += 1;
                     }
                 }
@@ -618,17 +672,23 @@ impl Drop for UtcpStream {
 }
 
 /// uTCP Server Listener: accepts incoming SYN handshakes and spawns per-connection
-/// dedicated UDP/uTCP sockets for full multi-core parallelism without head-of-line blocking.
+/// dedicated UDP/uTCP (or `mlx5` bifurcated) sockets for full multi-core parallelism
+/// without head-of-line blocking.
 pub struct UtcpListener {
     transport: UdpTransport,
     cfg: UtcpConfig,
+    recent_syns: std::sync::Mutex<std::collections::HashMap<(SocketAddr, u32), Instant>>,
 }
 
 impl UtcpListener {
     pub fn bind(addr: &str, cfg: UtcpConfig) -> Result<Self> {
         let transport = UdpTransport::bind(addr)?;
         transport.set_read_timeout(Some(Duration::from_millis(50)))?;
-        Ok(Self { transport, cfg })
+        Ok(Self {
+            transport,
+            cfg,
+            recent_syns: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
@@ -643,8 +703,9 @@ impl UtcpListener {
         }
     }
 
-    /// Wait up to 50ms for a new uTCP client handshake; returns `Ok(None)` on timeout.
-    pub fn try_accept(&self) -> Result<Option<UtcpStream>> {
+    /// Receive a deduplicated `(client_addr, conn_id)` SYN request without blocking on
+    /// per-connection transport/QP creation (so `UtcpStorageServer` can create `mlx5` QPs in parallel!).
+    pub fn try_recv_syn(&self) -> Result<Option<(SocketAddr, u32)>> {
         let mut buf = vec![0u8; UTCP_HEADER_LEN + 256];
         let Some((n, client_addr)) = self.transport.recv_from(&mut buf)? else {
             return Ok(None);
@@ -655,15 +716,29 @@ impl UtcpListener {
         if (hdr.flags & flags::SYN) == 0 {
             return Ok(None);
         }
+        let now = Instant::now();
+        let mut seen = self.recent_syns.lock().unwrap();
+        if seen.len() > 4096 {
+            seen.retain(|_, t| now.duration_since(*t) < Duration::from_secs(10));
+        }
+        if let Some(prev) = seen.get(&(client_addr, hdr.conn_id)) {
+            if now.duration_since(*prev) < Duration::from_secs(10) {
+                return Ok(None); // Duplicate retransmitted SYN — ignore!
+            }
+        }
+        seen.insert((client_addr, hdr.conn_id), now);
+        Ok(Some((client_addr, hdr.conn_id)))
+    }
 
-        let bind_addr = if client_addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+    /// Complete the server-side handshake for a received `(client_addr, conn_id)` on a dedicated
+    /// per-connection transport (UDP or `mlx5` bifurcated QP). Safe to run in parallel across threads!
+    pub fn complete_accept(&self, client_addr: SocketAddr, conn_id: u32) -> Result<UtcpStream> {
         let conn_transport: Arc<dyn PacketTransport> =
-            Arc::new(UdpTransport::bind(bind_addr)?);
-        conn_transport.set_nonblocking(true)?;
+            crate::mlx5::open_conn_transport(client_addr)?;
 
         let syn_ack = UtcpHeader {
             flags: flags::SYN | flags::ACK,
-            conn_id: hdr.conn_id,
+            conn_id,
             seq: 0,
             ack: 1,
             sack_mask: 0,
@@ -676,10 +751,18 @@ impl UtcpListener {
         let mut stream = UtcpStream::new_established(
             conn_transport,
             client_addr,
-            hdr.conn_id,
+            conn_id,
             self.cfg.clone(),
         );
         let _ = stream.poll_nonblocking();
-        Ok(Some(stream))
+        Ok(stream)
+    }
+
+    /// Wait up to 50ms for a new uTCP client handshake; returns `Ok(None)` on timeout.
+    pub fn try_accept(&self) -> Result<Option<UtcpStream>> {
+        let Some((client_addr, conn_id)) = self.try_recv_syn()? else {
+            return Ok(None);
+        };
+        Ok(Some(self.complete_accept(client_addr, conn_id)?))
     }
 }

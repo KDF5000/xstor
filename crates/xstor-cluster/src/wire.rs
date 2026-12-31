@@ -11,7 +11,7 @@ use xstor_engine::ChunkStore;
 
 use crate::types::{
     BlobMeta, BlobState, ChunkStripe, ClusterView, DiskInfo, GcTask, MetaReplicaPlacement,
-    MetaShardRoute, RepairPriority, RepairTask, ReplicaLoc, TrashBlobInfo,
+    MetaShardMetrics, MetaShardRoute, RepairPriority, RepairTask, ReplicaLoc, TrashBlobInfo,
 };
 
 const AB_SNAP_MAGIC: &[u8; 8] = b"XSTABSN1";
@@ -239,6 +239,36 @@ impl Encoder {
         for r in &g.replicas {
             self.replica(r);
         }
+    }
+
+    pub fn meta_metrics(&mut self, m: &MetaShardMetrics) {
+        self.u32(m.shard_id);
+        self.bool(m.is_leader);
+        self.u64(m.epoch);
+        self.u64(m.active_blobs);
+        self.u64(m.open_blobs);
+        self.u64(m.trash_blobs);
+        self.u64(m.read_ops);
+        self.u64(m.write_ops);
+        self.u64(m.list_ops);
+        self.u64(m.delete_ops);
+        self.u64(m.err_ops);
+        self.u64(m.raft_commit_batches);
+        self.u64(m.raft_commit_us_sum);
+        self.u64(m.create_ops);
+        self.u64(m.create_us_sum);
+        self.u64(m.commit_ops);
+        self.u64(m.commit_us_sum);
+        self.u64(m.get_ops);
+        self.u64(m.get_us_sum);
+        self.u64(m.del_ops);
+        self.u64(m.del_us_sum);
+        self.u64(m.rename_ops);
+        self.u64(m.rename_us_sum);
+        self.u64(m.restore_ops);
+        self.u64(m.restore_us_sum);
+        self.u64(m.list_lat_ops);
+        self.u64(m.list_us_sum);
     }
 }
 
@@ -489,6 +519,38 @@ impl<'a> Decoder<'a> {
             key,
             expire_at_ms,
             replicas,
+        })
+    }
+
+    pub fn meta_metrics(&mut self) -> Result<MetaShardMetrics> {
+        Ok(MetaShardMetrics {
+            shard_id: self.u32()?,
+            is_leader: self.bool()?,
+            epoch: self.u64()?,
+            active_blobs: self.u64()?,
+            open_blobs: self.u64()?,
+            trash_blobs: self.u64()?,
+            read_ops: self.u64()?,
+            write_ops: self.u64()?,
+            list_ops: self.u64()?,
+            delete_ops: self.u64()?,
+            err_ops: self.u64()?,
+            raft_commit_batches: self.u64()?,
+            raft_commit_us_sum: self.u64()?,
+            create_ops: self.u64().unwrap_or(0),
+            create_us_sum: self.u64().unwrap_or(0),
+            commit_ops: self.u64().unwrap_or(0),
+            commit_us_sum: self.u64().unwrap_or(0),
+            get_ops: self.u64().unwrap_or(0),
+            get_us_sum: self.u64().unwrap_or(0),
+            del_ops: self.u64().unwrap_or(0),
+            del_us_sum: self.u64().unwrap_or(0),
+            rename_ops: self.u64().unwrap_or(0),
+            rename_us_sum: self.u64().unwrap_or(0),
+            restore_ops: self.u64().unwrap_or(0),
+            restore_us_sum: self.u64().unwrap_or(0),
+            list_lat_ops: self.u64().unwrap_or(0),
+            list_us_sum: self.u64().unwrap_or(0),
         })
     }
 }

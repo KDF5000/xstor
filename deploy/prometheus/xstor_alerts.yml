@@ -1,0 +1,67 @@
+# xstor Production Prometheus Alerting Rules (Alertmanager)
+groups:
+  - name: xstor-cluster-critical
+    interval: 15s
+    rules:
+      - alert: XstorDiskDead
+        expr: (xstor_cluster_disks_total - xstor_cluster_disks_alive) > 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "xstor D-Server disk(s) marked DEAD"
+          description: "{{ $value }} disk(s) are currently DEAD. Verify D-Server process health and Custodian repair progress."
+
+      - alert: XstorClusterCapacityHigh
+        expr: (1 - (xstor_cluster_capacity_bytes{type="free"} / clamp_min(xstor_cluster_capacity_bytes{type="total"}, 1))) > 0.80
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "xstor cluster disk usage above 80%"
+          description: "Cluster storage utilization is {{ $value | humanizePercentage }}. Plan node/disk expansion and trigger rebalance."
+
+      - alert: XstorClusterCapacityCritical
+        expr: (1 - (xstor_cluster_capacity_bytes{type="free"} / clamp_min(xstor_cluster_capacity_bytes{type="total"}, 1))) > 0.90
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "xstor cluster disk usage above 90%"
+          description: "Cluster storage utilization is {{ $value | humanizePercentage }}. Immediate expansion or Trash TTL reduction required."
+
+      - alert: XstorMetaRaftCommitLatencyHigh
+        expr: xstor_meta_raft_commit_latency_ms > 5
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Meta-Shard {{ $labels.shard }} Raft Group-Commit latency elevated"
+          description: "Raft Group-Commit latency is {{ $value }}ms (> 5ms threshold). Inspect NVMe FUA latency and network RTT."
+
+      - alert: XstorMetaErrorRateSpike
+        expr: rate(xstor_meta_ops_total{op="error"}[1m]) > 5
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Meta-Shard {{ $labels.shard }} RPC error rate elevated"
+          description: "Meta-Shard {{ $labels.shard }} is experiencing {{ $value | printf \"%.1f\" }} errors/s."
+
+      - alert: XstorTrashGcBacklog
+        expr: sum(xstor_meta_blobs{state="trash"}) > 100000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "xstor Trash async GC backlog growing"
+          description: "Cluster has {{ $value }} objects in Trash. Check Custodian HA leader health and GC rate limits."
+
+      - alert: XstorNodeRssHigh
+        expr: xstor_node_rss_bytes > 2147483648
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "xstor node {{ $labels.node }} RSS memory exceeds 2 GiB"
+          description: "Node {{ $labels.node }} RSS is {{ $value | humanize1024 }}B. Check allocator arena hygiene and Meta-Shard cardinality."

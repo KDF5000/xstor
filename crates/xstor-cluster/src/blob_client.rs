@@ -6,9 +6,54 @@
 //! - Best-effort orphan chunk cleanup if a replica write fails mid-upload.
 //! - Automatic per-stripe read failover + asynchronous `ReportBadChunk` to `MetaShard`.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
+
+/// Persistent worker pool for parallel 3-replica `WriteChunk` fanout.
+/// Eliminates ~9,000 OS `clone()`/`pthread_join()` syscalls/sec on high-QPS `put_blob` paths!
+struct ReplicaFanoutPool {
+    queue: Arc<(Mutex<VecDeque<Box<dyn FnOnce() + Send + 'static>>>, Condvar)>,
+}
+
+impl ReplicaFanoutPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<ReplicaFanoutPool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let queue: Arc<(Mutex<VecDeque<Box<dyn FnOnce() + Send + 'static>>>, Condvar)> =
+                Arc::new((Mutex::new(VecDeque::with_capacity(256)), Condvar::new()));
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(8, 32))
+                .unwrap_or(16);
+            for i in 0..workers {
+                let q = Arc::clone(&queue);
+                let _ = std::thread::Builder::new()
+                    .name(format!("xstor-rep-pool-{}", i))
+                    .spawn(move || loop {
+                        let task = {
+                            let (mu, cv) = &*q;
+                            let mut guard = mu.lock().unwrap();
+                            while guard.is_empty() {
+                                guard = cv.wait(guard).unwrap();
+                            }
+                            guard.pop_front().unwrap()
+                        };
+                        task();
+                    });
+            }
+            Self { queue }
+        })
+    }
+
+    #[inline]
+    fn submit(&self, f: impl FnOnce() + Send + 'static) {
+        let (mu, cv) = &*self.queue;
+        let mut guard = mu.lock().unwrap();
+        guard.push_back(Box::new(f));
+        cv.notify_one();
+    }
+}
 
 use xstor_core::{Result, XstorError};
 use xstor_utcp::{UtcpConfig, UtcpStorageClient};
@@ -31,6 +76,15 @@ pub struct BlobClient {
     default_replicas: u32,
     chunk_size: u64,
     stop_lease: Arc<AtomicBool>,
+    /// Persistent uTCP connection pool keyed by D-Server `data_addr` (eliminates per-op
+    /// handshake + OS thread spawn overhead on D-Server!).
+    dserver_pool: Arc<Mutex<HashMap<String, Vec<UtcpStorageClient>>>>,
+    /// Persistent TCP MetaShardClient pool keyed by `shard_id` (eliminates per-RPC TCP 3-way
+    /// handshake on `CreateBlob`, `CommitBlob`, `GetBlob`, `DeleteBlob`, `RenameBlob`, `Restore`!).
+    meta_clients: Arc<RwLock<HashMap<u32, MetaShardClient>>>,
+    /// Round-robin replica cursor for balanced reads across ALL replicas (even though
+    /// `PlacementDict` canonicalizes replicas in sorted `(node_id, disk_id)` order).
+    read_rr: Arc<AtomicUsize>,
 }
 
 impl Drop for BlobClient {
@@ -111,7 +165,67 @@ impl BlobClient {
             default_replicas: default_replicas.max(1),
             chunk_size: chunk_size.max(64 * 1024),
             stop_lease,
+            dserver_pool: Arc::new(Mutex::new(HashMap::new())),
+            meta_clients: Arc::new(RwLock::new(HashMap::new())),
+            read_rr: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    fn get_or_create_meta_client(&self, route: &MetaShardRoute) -> MetaShardClient {
+        if let Some(cli) = self.meta_clients.read().unwrap().get(&route.shard_id) {
+            return cli.clone();
+        }
+        let cli = MetaShardClient::with_peers(&route.leader_addr, &route.peer_addrs);
+        self.meta_clients
+            .write()
+            .unwrap()
+            .insert(route.shard_id, cli.clone());
+        cli
+    }
+
+    /// Borrow a persistent uTCP client from `pool` (or dial lazily) and execute `f`.
+    /// On a stale pooled connection error, transparently reconnects once before returning error.
+    fn with_ds_conn_pool<T, F>(
+        pool: &Mutex<HashMap<String, Vec<UtcpStorageClient>>>,
+        addr: &str,
+        mut f: F,
+    ) -> Result<T>
+    where
+        F: FnMut(&mut UtcpStorageClient) -> Result<T>,
+    {
+        let cached = pool.lock().unwrap().get_mut(addr).and_then(|v| v.pop());
+        if let Some(mut cli) = cached {
+            match f(&mut cli) {
+                Ok(v) => {
+                    let mut guard = pool.lock().unwrap();
+                    let list = guard.entry(addr.to_string()).or_default();
+                    if list.len() < 16 {
+                        list.push(cli);
+                    }
+                    return Ok(v);
+                }
+                Err(_) => {
+                    // Drop stale connection and fall through to one fresh dial.
+                }
+            }
+        }
+        let mut cli = UtcpStorageClient::connect(addr, UtcpConfig::default())?;
+        let res = f(&mut cli);
+        if res.is_ok() {
+            let mut guard = pool.lock().unwrap();
+            let list = guard.entry(addr.to_string()).or_default();
+            if list.len() < 16 {
+                list.push(cli);
+            }
+        }
+        res
+    }
+
+    fn with_ds_conn<T, F>(&self, addr: &str, f: F) -> Result<T>
+    where
+        F: FnMut(&mut UtcpStorageClient) -> Result<T>,
+    {
+        Self::with_ds_conn_pool(&self.dserver_pool, addr, f)
     }
 
     pub fn client_id(&self) -> u64 {
@@ -142,7 +256,7 @@ impl BlobClient {
         F: FnMut(&MetaShardClient) -> Result<T>,
     {
         let route = self.route_meta(bucket, key)?;
-        let cli = MetaShardClient::with_peers(&route.leader_addr, &route.peer_addrs);
+        let cli = self.get_or_create_meta_client(&route);
         match f(&cli) {
             Ok(v) => Ok((cli, v)),
             Err(e) => {
@@ -156,6 +270,7 @@ impl BlobClient {
                             || m.contains("closed")
                             || m.contains("no meta peers")
                             || m.contains("empty meta response")
+                            || m.contains("OUT_OF_RANGE")
                     }
                     _ => false,
                 };
@@ -166,6 +281,10 @@ impl BlobClient {
                 let fresh_route = self.route_meta(bucket, key)?;
                 let fresh_cli =
                     MetaShardClient::with_peers(&fresh_route.leader_addr, &fresh_route.peer_addrs);
+                self.meta_clients
+                    .write()
+                    .unwrap()
+                    .insert(fresh_route.shard_id, fresh_cli.clone());
                 let v = f(&fresh_cli)?;
                 Ok((fresh_cli, v))
             }
@@ -201,6 +320,9 @@ impl BlobClient {
 
     /// Put a Blob pinned to a specific storage engine profile (`""`/`"any"`, `"raw-uring"`,
     /// `"spdk-nvme"`, `"ext4-direct"`).
+    ///
+    /// Fast path for single-stripe blobs (<= `chunk_size` and <= 2 MiB): uses persistent pooled
+    /// uTCP connections + combined 1-RTT `WriteChunk(create+append+seal+sync)` across all replicas!
     pub fn put_blob_with_profile(
         &self,
         bucket: &str,
@@ -208,10 +330,191 @@ impl BlobClient {
         data: &[u8],
         storage_profile: &str,
     ) -> Result<BlobMeta> {
+        if (data.len() as u64) <= self.chunk_size && data.len() <= 2 * 1024 * 1024 {
+            return self.put_single_stripe_fast(bucket, key, data, storage_profile);
+        }
         let mut cursor = std::io::Cursor::new(data);
         let (meta, _) =
             self.put_blob_from_reader_with_profile(bucket, key, &mut cursor, storage_profile)?;
         Ok(meta)
+    }
+
+    fn put_single_stripe_fast(
+        &self,
+        bucket: &str,
+        key: &str,
+        data: &[u8],
+        storage_profile: &str,
+    ) -> Result<BlobMeta> {
+        let create_seq = self.alloc_req_seq();
+        let (meta_cli, mut blob) = self.call_meta_with_failover(bucket, key, |cli| {
+            cli.create_blob_idempotent(
+                bucket,
+                key,
+                self.default_replicas,
+                self.chunk_size,
+                self.client_id,
+                create_seq,
+                self.lease_ttl_ms,
+                storage_profile,
+            )
+        })?;
+        let mut stripe = blob
+            .chunks
+            .first()
+            .cloned()
+            .ok_or_else(|| XstorError::Protocol("CreateBlob returned no stripe".into()))?;
+
+        let mut exclude_nodes: Vec<NodeId> = Vec::new();
+        let mut all_created: Vec<ReplicaLoc> = Vec::new();
+        const MAX_FAILOVERS: usize = 3;
+
+        let payload_arc: Arc<[u8]> = Arc::from(data);
+        for attempt in 0..=MAX_FAILOVERS {
+            let n_rep = stripe.replicas.len();
+            let results: Vec<(ReplicaLoc, Result<u64>)> = if n_rep <= 1 {
+                stripe
+                    .replicas
+                    .iter()
+                    .map(|rep| {
+                        let r = self.with_ds_conn(&rep.data_addr, |cli| {
+                            cli.write_chunk(
+                                rep.disk_id,
+                                rep.chunk_id,
+                                rep.version,
+                                true,
+                                true,
+                                true,
+                                &payload_arc,
+                            )
+                        });
+                        (rep.clone(), r)
+                    })
+                    .collect()
+            } else {
+                // Zero-pthread-spawn parallel fanout: dispatch replicas 1..N onto the persistent
+                // `ReplicaFanoutPool` and execute replica 0 inline on the caller thread!
+                let remote_count = n_rep - 1;
+                let done = Arc::new((
+                    Mutex::new(Vec::<(ReplicaLoc, Result<u64>)>::with_capacity(remote_count)),
+                    Condvar::new(),
+                ));
+                let pool = ReplicaFanoutPool::global();
+                for rep in &stripe.replicas[1..] {
+                    let rep_c = rep.clone();
+                    let ds_pool = Arc::clone(&self.dserver_pool);
+                    let pay = Arc::clone(&payload_arc);
+                    let done_c = Arc::clone(&done);
+                    pool.submit(move || {
+                        let r = Self::with_ds_conn_pool(&ds_pool, &rep_c.data_addr, |cli| {
+                            cli.write_chunk(
+                                rep_c.disk_id,
+                                rep_c.chunk_id,
+                                rep_c.version,
+                                true,
+                                true,
+                                true,
+                                &pay,
+                            )
+                        });
+                        let (mu, cv) = &*done_c;
+                        let mut g = mu.lock().unwrap();
+                        g.push((rep_c, r));
+                        if g.len() >= remote_count {
+                            cv.notify_one();
+                        }
+                    });
+                }
+                let rep0 = stripe.replicas[0].clone();
+                let r0 = self.with_ds_conn(&rep0.data_addr, |cli| {
+                    cli.write_chunk(
+                        rep0.disk_id,
+                        rep0.chunk_id,
+                        rep0.version,
+                        true,
+                        true,
+                        true,
+                        &payload_arc,
+                    )
+                });
+                let (mu, cv) = &*done;
+                let mut g = mu.lock().unwrap();
+                while g.len() < remote_count {
+                    g = cv.wait(g).unwrap();
+                }
+                let mut out = Vec::with_capacity(n_rep);
+                out.push((rep0, r0));
+                out.append(&mut *g);
+                out
+            };
+
+            let mut bad_nodes = Vec::new();
+            let mut last_err = None;
+            for (rep, r) in results {
+                match r {
+                    Ok(_) => all_created.push(rep),
+                    Err(e) => {
+                        if rep.node_id != u32::MAX {
+                            bad_nodes.push(rep.node_id);
+                        }
+                        last_err = Some(e);
+                    }
+                }
+            }
+
+            if bad_nodes.is_empty() {
+                break;
+            }
+            if attempt >= MAX_FAILOVERS {
+                Self::cleanup_replicas(&all_created);
+                return Err(last_err
+                    .unwrap_or_else(|| XstorError::Protocol("write_chunk failed on all attempts".into())));
+            }
+            for nid in bad_nodes {
+                if !exclude_nodes.contains(&nid) {
+                    exclude_nodes.push(nid);
+                }
+            }
+            stripe = match meta_cli.replace_last_stripe(
+                bucket,
+                key,
+                self.client_id,
+                self.default_replicas,
+                &exclude_nodes,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    Self::cleanup_replicas(&all_created);
+                    return Err(e);
+                }
+            };
+            if let Some(first) = blob.chunks.first_mut() {
+                *first = stripe.clone();
+            }
+        }
+
+        let total_written = data.len() as u64;
+        if let Some(first) = blob.chunks.first_mut() {
+            first.offset = 0;
+            first.size = total_written;
+        }
+        let commit_seq = self.alloc_req_seq();
+        if let Err(e) = self.call_meta_with_failover(bucket, key, |cli| {
+            cli.commit_blob_idempotent(
+                bucket,
+                key,
+                self.client_id,
+                commit_seq,
+                total_written,
+                &[total_written],
+            )
+        }) {
+            Self::cleanup_replicas(&all_created);
+            return Err(e);
+        }
+        blob.state = BlobState::Committed;
+        blob.size = total_written;
+        Ok(blob)
     }
 
     /// Open a Colossus-style Append-Only Blob writer: immediately visible (`Open`) on creation,
@@ -891,14 +1194,20 @@ impl BlobClient {
             // Mid-stripe resumable replica failover: if a replica dies mid-download at offset `pos`,
             // report bad chunk and seamlessly resume from the next healthy replica at `pos`!
             let mut pos = 0u64;
-            let mut rep_idx = 0usize;
+            let n_rep = stripe.replicas.len();
+            let start_rep = if n_rep > 0 {
+                self.read_rr.fetch_add(1, Ordering::Relaxed) % n_rep
+            } else {
+                0
+            };
+            let mut tried = 0usize;
             let mut active: Option<(ReplicaLoc, UtcpStorageClient)> = None;
             let mut last_err: Option<XstorError> = None;
             while pos < stripe.size {
                 if active.is_none() {
-                    while rep_idx < stripe.replicas.len() {
-                        let cand = &stripe.replicas[rep_idx];
-                        rep_idx += 1;
+                    while tried < n_rep {
+                        let cand = &stripe.replicas[(start_rep + tried) % n_rep];
+                        tried += 1;
                         match UtcpStorageClient::connect(&cand.data_addr, UtcpConfig::default()) {
                             Ok(cli) => {
                                 active = Some((cand.clone(), cli));
@@ -990,8 +1299,15 @@ impl BlobClient {
 
             let mut last_err = None;
             let mut got = None;
-            for rep in &stripe.replicas {
-                match Self::read_from_replica(rep, local_start, want) {
+            let n_rep = stripe.replicas.len();
+            let start_idx = if n_rep > 0 {
+                self.read_rr.fetch_add(1, Ordering::Relaxed) % n_rep
+            } else {
+                0
+            };
+            for step_i in 0..n_rep {
+                let rep = &stripe.replicas[(start_idx + step_i) % n_rep];
+                match self.read_from_replica(rep, local_start, want) {
                     Ok(bytes) => {
                         got = Some(bytes);
                         break;
@@ -1111,29 +1427,31 @@ impl BlobClient {
         Ok(meta)
     }
 
-    fn read_from_replica(rep: &ReplicaLoc, offset: u64, total_len: usize) -> Result<Vec<u8>> {
-        let mut cli = UtcpStorageClient::connect(&rep.data_addr, UtcpConfig::default())?;
-        let mut out = Vec::with_capacity(total_len);
-        let mut pos = 0usize;
-        while pos < total_len {
-            let step = (total_len - pos).min(256 * 1024);
-            let chunk = cli.read_chunk(rep.disk_id, rep.chunk_id, offset + pos as u64, step)?;
-            if chunk.is_empty() {
-                break;
+    fn read_from_replica(&self, rep: &ReplicaLoc, offset: u64, total_len: usize) -> Result<Vec<u8>> {
+        self.with_ds_conn(&rep.data_addr, |cli| {
+            let mut out = Vec::with_capacity(total_len);
+            let mut pos = 0usize;
+            while pos < total_len {
+                let step = (total_len - pos).min(256 * 1024);
+                let chunk =
+                    cli.read_chunk(rep.disk_id, rep.chunk_id, offset + pos as u64, step)?;
+                if chunk.is_empty() {
+                    break;
+                }
+                out.extend_from_slice(&chunk);
+                pos += chunk.len();
             }
-            out.extend_from_slice(&chunk);
-            pos += chunk.len();
-        }
-        if out.len() != total_len {
-            return Err(XstorError::Protocol(format!(
-                "short read from replica ({}, {}): got {}, expected {}",
-                rep.node_id,
-                rep.disk_id,
-                out.len(),
-                total_len
-            )));
-        }
-        Ok(out)
+            if out.len() != total_len {
+                return Err(XstorError::Protocol(format!(
+                    "short read from replica ({}, {}): got {}, expected {}",
+                    rep.node_id,
+                    rep.disk_id,
+                    out.len(),
+                    total_len
+                )));
+            }
+            Ok(out)
+        })
     }
 
     /// Same-shard atomic zero-copy Blob Rename (ordered dual-lock across 32 FSM buckets).
@@ -1695,8 +2013,8 @@ mod tests {
         let root_cli = RootClient::new(&root_addr);
         std::thread::sleep(std::time::Duration::from_millis(30));
 
-        // 3 nodes, each with 2 heterogeneous disks: disk0 = raw-uring, disk1 = spdk-nvme!
-        for node_id in 1..=3u32 {
+        // 4 nodes, each with 2 heterogeneous disks: disk0 = raw-uring, disk1 = spdk-nvme!
+        for node_id in 1..=4u32 {
             let img0 = format!("/tmp/xstor_prof_n{}_d0_{}.img", node_id, pid);
             let img1 = format!("/tmp/xstor_prof_n{}_d1_{}.img", node_id, pid);
             let _ = std::fs::remove_file(&img0);
@@ -1825,6 +2143,62 @@ mod tests {
             "all reopened & force-opened chunks must preserve spdk-nvme affinity!"
         );
         assert_eq!(reader_cli.get_blob("wal", "db-01.log").unwrap(), expected);
+
+        // 6. Lease-Expired Orphan `Open` Blob Auto-Recovery + Instant Repair on Dead Disk:
+        //    - A writer with 300ms lease opens `wal/orphan.log`, appends data, flushes, and "crashes"
+        //      (drops without `seal()`).
+        //    - One replica's disk is marked DEAD.
+        //    - After lease expires, `Custodian::run_once()` automatically fences & seals the orphan
+        //      `Open` blob to `Committed` AND repairs the dead replica back to 3 healthy replicas!
+        let orphan_data = b"ORPHAN-CRASHED-WRITER-DURABLE-BYTES";
+        let dead_target = {
+            let crash_cli =
+                BlobClient::connect_with_options(&root_addr, 3, DEFAULT_CHUNK_SIZE, 300).unwrap();
+            let mut ow = crash_cli.open_append("wal", "orphan.log", "spdk-nvme").unwrap();
+            ow.append(orphan_data).unwrap();
+            ow.flush().unwrap();
+            let st_orphan = reader_cli.stat_blob("wal", "orphan.log").unwrap();
+            assert_eq!(st_orphan.state, BlobState::Open);
+            let rep0 = st_orphan.chunks[0].replicas[0].clone();
+            // Simulate writer crash: drop `ow` & `crash_cli` (stops lease renewal) without `seal()`!
+            drop(ow);
+            drop(crash_cli);
+            (rep0.node_id, rep0.disk_id)
+        };
+        RootClient::new(&root_addr)
+            .mark_disk_dead(dead_target.0, dead_target.1)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(450));
+
+        let custodian = CustodianService::new(CustodianConfig {
+            root_addr: root_addr.clone(),
+            scan_interval_ms: 100,
+            ..CustodianConfig::default()
+        });
+        let repaired_cnt = custodian.run_once().unwrap();
+        assert_eq!(
+            custodian.recovered_open_count(),
+            1,
+            "Custodian must auto-seal the expired Open blob!"
+        );
+        assert!(
+            repaired_cnt >= 1,
+            "Custodian must immediately repair the newly sealed blob's dead replica in the same cycle!"
+        );
+        let st_recovered = reader_cli.stat_blob("wal", "orphan.log").unwrap();
+        assert_eq!(st_recovered.state, BlobState::Committed);
+        assert_eq!(st_recovered.size, orphan_data.len() as u64);
+        assert!(
+            st_recovered.chunks[0]
+                .replicas
+                .iter()
+                .all(|r| (r.node_id, r.disk_id) != dead_target),
+            "dead disk replica must be replaced with a healthy node!"
+        );
+        assert_eq!(
+            reader_cli.get_blob("wal", "orphan.log").unwrap(),
+            orphan_data
+        );
 
         meta_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         root_stop.store(true, std::sync::atomic::Ordering::Relaxed);

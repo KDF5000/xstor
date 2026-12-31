@@ -3,6 +3,13 @@ name = "xstor-utcp"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+# Open-source Linux AF_XDP zero-copy UMEM packet transport (no DPDK/NIC-unbind required).
+af-xdp = []
+# Open-source DPDK PMD poll-mode packet transport (rte_eth_rx_burst / rte_eth_tx_burst).
+dpdk = []
+
 [dependencies]
 xstor-core.workspace = true
 xstor-engine.workspace = true

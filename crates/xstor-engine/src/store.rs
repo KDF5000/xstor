@@ -1076,38 +1076,88 @@ impl ChunkStore {
 
     /// Read `len` bytes from `chunk_id` starting at `offset` (O(log N) binary search over extents).
     pub fn read_chunk(&self, chunk_id: ChunkId, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(len);
+        self.read_chunk_into(chunk_id, offset, len, &mut out)?;
+        Ok(out)
+    }
+
+    /// Zero-allocation read appending directly into caller's reusable buffer `out`.
+    /// Fast-paths single-extent reads on the stack (zero `Vec<Extent>` alloc, zero extra `Vec<u8>` alloc).
+    pub fn read_chunk_into(
+        &self,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: usize,
+        out_vec: &mut Vec<u8>,
+    ) -> Result<usize> {
         if len == 0 {
-            return Ok(Vec::new());
+            return Ok(0);
         }
         let t0 = Instant::now();
         let io_class = IoClass::classify(len);
         let shard = self.shard(chunk_id);
 
-        let (target_end, overlapping): (u64, Vec<Extent>) = {
+        enum MatchedExtents {
+            One(Extent),
+            Many(Vec<Extent>),
+        }
+
+        let (target_end, matched) = {
             let map = shard.chunks.read().unwrap();
             let meta = map.get(&chunk_id).ok_or(XstorError::ChunkNotFound(chunk_id))?;
             if offset >= meta.size {
-                return Ok(Vec::new());
+                return Ok(0);
             }
             let end = (offset + len as u64).min(meta.size);
             let start_idx = meta
                 .extents
                 .partition_point(|e| e.logical_offset + e.data_len as u64 <= offset);
-            let mut exts = Vec::new();
-            for e in &meta.extents[start_idx..] {
-                if e.logical_offset >= end {
-                    break;
+            let slice = &meta.extents[start_idx..];
+            if let Some(first) = slice.first() {
+                if first.logical_offset >= end {
+                    return Ok(0);
                 }
-                exts.push(*e);
+                if slice.len() == 1 || slice[1].logical_offset >= end {
+                    (end, MatchedExtents::One(*first))
+                } else {
+                    let mut exts = Vec::with_capacity(slice.len().min(8));
+                    for e in slice {
+                        if e.logical_offset >= end {
+                            break;
+                        }
+                        exts.push(*e);
+                    }
+                    (end, MatchedExtents::Many(exts))
+                }
+            } else {
+                return Ok(0);
             }
-            (end, exts)
         };
 
         let out_len = (target_end - offset) as usize;
-        let mut out: Vec<u8> = Vec::with_capacity(out_len);
-        unsafe { out.set_len(out_len) };
+        let base_len = out_vec.len();
+        out_vec.reserve(out_len);
+        unsafe { out_vec.set_len(base_len + out_len) };
+        let out = &mut out_vec[base_len..base_len + out_len];
 
-        for ext in overlapping {
+        let mut single_arr = [Extent {
+            logical_offset: 0,
+            data_len: 0,
+            start_lba: 0,
+            block_count: 0,
+            crc32c: 0,
+            is_small_slab: false,
+            payload_offset: 0,
+        }; 1];
+        let overlapping: &[Extent] = match &matched {
+            MatchedExtents::One(e) => {
+                single_arr[0] = *e;
+                &single_arr
+            }
+            MatchedExtents::Many(v) => v.as_slice(),
+        };
+
+        for &ext in overlapping {
             let ext_start = ext.logical_offset;
             let ext_end = ext_start + ext.data_len as u64;
             let copy_start = offset.max(ext_start);
@@ -1132,6 +1182,7 @@ impl ChunkStore {
                 );
                 if let Err(e) = read_res {
                     shard.dma_pool.release(dma_buf);
+                    out_vec.truncate(base_len);
                     return Err(e);
                 }
                 let src_off = (rel_start - aligned_rel_start) as usize;
@@ -1150,6 +1201,7 @@ impl ChunkStore {
             );
             if let Err(e) = read_res {
                 shard.dma_pool.release(dma_buf);
+                out_vec.truncate(base_len);
                 return Err(e);
             }
 
@@ -1159,6 +1211,7 @@ impl ChunkStore {
                 let actual = crc32c(valid);
                 if actual != ext.crc32c {
                     shard.dma_pool.release(dma_buf);
+                    out_vec.truncate(base_len);
                     return Err(XstorError::ChecksumMismatch {
                         chunk_id,
                         expected: ext.crc32c,
@@ -1188,7 +1241,7 @@ impl ChunkStore {
             }
         }
 
-        Ok(out)
+        Ok(out_len)
     }
 
     /// Seal a chunk so it becomes immutable (Colossus EC / replication invariant).
@@ -1241,7 +1294,10 @@ impl ChunkStore {
         }
 
         // Coalesce contiguous LBA ranges before issuing NVMe TRIM (BLKDISCARD),
-        // turning 16,384 individual 4KiB TRIM ioctls into 1 contiguous 64MiB TRIM!
+        // and only TRIM large extents (>= 1 MiB / 256 blocks). Small-slab blocks
+        // (4KiB–64KiB) are immediately reused in-place by the allocator; issuing
+        // synchronous BLKDISCARD on 8KiB blocks hurts SSD FTL and stalls Delete IOPS!
+        const MIN_TRIM_BLOCKS: u64 = 256;
         if self.cfg.enable_trim && !removed.extents.is_empty() {
             let mut ranges: Vec<(u64, u64)> = removed
                 .extents
@@ -1257,21 +1313,27 @@ impl ChunkStore {
                 if lba == cur_start + cur_len {
                     cur_len += len;
                 } else {
-                    let _ = self
-                        .scheduler
-                        .trim(cur_start * BLOCK_SIZE as u64, cur_len * BLOCK_SIZE as u64);
-                    total_trimmed += cur_len;
+                    if cur_len >= MIN_TRIM_BLOCKS {
+                        let _ = self
+                            .scheduler
+                            .trim(cur_start * BLOCK_SIZE as u64, cur_len * BLOCK_SIZE as u64);
+                        total_trimmed += cur_len;
+                    }
                     cur_start = lba;
                     cur_len = len;
                 }
             }
-            let _ = self
-                .scheduler
-                .trim(cur_start * BLOCK_SIZE as u64, cur_len * BLOCK_SIZE as u64);
-            total_trimmed += cur_len;
-            self.metrics
-                .trim_blocks
-                .fetch_add(total_trimmed, Ordering::Relaxed);
+            if cur_len >= MIN_TRIM_BLOCKS {
+                let _ = self
+                    .scheduler
+                    .trim(cur_start * BLOCK_SIZE as u64, cur_len * BLOCK_SIZE as u64);
+                total_trimmed += cur_len;
+            }
+            if total_trimmed > 0 {
+                self.metrics
+                    .trim_blocks
+                    .fetch_add(total_trimmed, Ordering::Relaxed);
+            }
         }
         Ok(())
     }
@@ -1282,6 +1344,15 @@ impl ChunkStore {
         let map = shard.chunks.read().unwrap();
         map.get(&chunk_id)
             .cloned()
+            .ok_or(XstorError::ChunkNotFound(chunk_id))
+    }
+
+    /// O(1) zero-allocation chunk summary `(state, version, size)` without cloning `Vec<Extent>`.
+    pub fn stat_chunk_summary(&self, chunk_id: ChunkId) -> Result<(ChunkState, ChunkVersion, u64)> {
+        let shard = self.shard(chunk_id);
+        let map = shard.chunks.read().unwrap();
+        map.get(&chunk_id)
+            .map(|m| (m.state, m.version, m.size))
             .ok_or(XstorError::ChunkNotFound(chunk_id))
     }
 
@@ -1451,6 +1522,49 @@ mod tests {
             assert_eq!(store.read_chunk(101, p1.len() as u64, p2.len()).unwrap(), p2);
             assert_eq!(store.read_chunk(102, 0, p3.len()).unwrap(), p3);
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_spdk_concurrent_sync_crc() {
+        let path = format!("/tmp/xstor_spdk_conc_{}.img", std::process::id());
+        let _ = std::fs::remove_file(&path);
+        let cfg = EngineConfig {
+            device_path: path.clone(),
+            capacity_bytes: 64 * 1024 * 1024,
+            num_shards: 4,
+            backend: xstor_core::IoBackendKind::Spdk,
+            verify_checksums: true,
+            ..EngineConfig::default()
+        };
+        let store = std::sync::Arc::new(ChunkStore::open(cfg).unwrap());
+        let mut hs = Vec::new();
+        for tid in 0..8u64 {
+            let s = std::sync::Arc::clone(&store);
+            hs.push(std::thread::spawn(move || {
+                let mut buf = vec![0x5Au8; 4096];
+                for i in 0..250u64 {
+                    let cid = (tid << 32) | i;
+                    let fill = (i & 0xFF) as u8;
+                    buf[0] = fill;
+                    buf[4095] = fill;
+                    s.create_chunk(cid, 1).unwrap();
+                    s.append_chunk_sync(cid, &buf).unwrap();
+                    s.seal_chunk(cid).unwrap();
+                }
+                for i in 0..250u64 {
+                    let cid = (tid << 32) | i;
+                    let fill = (i & 0xFF) as u8;
+                    let got = s.read_chunk(cid, 0, 4096).unwrap();
+                    assert_eq!(got[0], fill);
+                    assert_eq!(got[4095], fill);
+                }
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        drop(store);
         let _ = std::fs::remove_file(&path);
     }
 }

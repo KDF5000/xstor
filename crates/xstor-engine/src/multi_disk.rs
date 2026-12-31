@@ -117,6 +117,27 @@ impl MultiDiskStore {
         self.resolve(disk_id)?.store.append_chunk(chunk_id, data)
     }
 
+    /// 1× Zero-Write-Amplification Durable Sync Append (Self-Describing Inline Log + NVMe FUA):
+    /// commits data + header in 1 single hardware FUA write (`RWF_DSYNC` / SPDK FUA) with
+    /// zero `fdatasync` and zero cross-disk lock contention.
+    #[inline]
+    pub fn append_chunk_sync(
+        &self,
+        disk_id: DiskId,
+        chunk_id: ChunkId,
+        data: &[u8],
+    ) -> Result<u64> {
+        self.resolve(disk_id)?
+            .store
+            .append_chunk_sync(chunk_id, data)
+    }
+
+    /// Flush WAL + NVMe write cache on a single target disk (never touches sibling disks / Meta-WAL).
+    #[inline]
+    pub fn sync_disk(&self, disk_id: DiskId) -> Result<()> {
+        self.resolve(disk_id)?.store.sync()
+    }
+
     #[inline]
     pub fn read_chunk(
         &self,
@@ -128,6 +149,20 @@ impl MultiDiskStore {
         self.resolve(disk_id)?
             .store
             .read_chunk(chunk_id, offset, len)
+    }
+
+    #[inline]
+    pub fn read_chunk_into(
+        &self,
+        disk_id: DiskId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<usize> {
+        self.resolve(disk_id)?
+            .store
+            .read_chunk_into(chunk_id, offset, len, out)
     }
 
     #[inline]
@@ -143,6 +178,14 @@ impl MultiDiskStore {
     #[inline]
     pub fn stat_chunk(&self, disk_id: DiskId, chunk_id: ChunkId) -> Result<ChunkMeta> {
         self.resolve(disk_id)?.store.stat_chunk(chunk_id)
+    }
+
+    pub fn stat_chunk_summary(
+        &self,
+        disk_id: DiskId,
+        chunk_id: ChunkId,
+    ) -> Result<(xstor_core::ChunkState, ChunkVersion, u64)> {
+        self.resolve(disk_id)?.store.stat_chunk_summary(chunk_id)
     }
 
     /// Flush WAL + NVMe write cache on every managed disk.

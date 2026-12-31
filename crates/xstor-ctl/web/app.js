@@ -4,6 +4,7 @@
   const VIEW_TITLES = {
     overview: "集群概览",
     topology: "集群拓扑",
+    metrics: "实时监控",
     disks: "节点与磁盘",
     raft: "元数据与共识",
     blobs: "对象浏览",
@@ -131,6 +132,7 @@
       el.classList.toggle("active", el.id === "view-" + view);
     });
     document.getElementById("page-title").textContent = VIEW_TITLES[view] || view;
+    if (view === "metrics") loadMetrics();
     if (view === "blobs") loadBlobs();
     if (view === "diagnostics") loadLogs();
     if (view === "audit") loadAudit();
@@ -1215,6 +1217,7 @@
     document.getElementById("btn-refresh").addEventListener("click", () => {
       loadStatus();
       loadAudit();
+      if (state.view === "metrics") loadMetrics();
       if (state.view === "blobs") loadBlobs();
       if (state.view === "diagnostics") loadLogs();
     });
@@ -1241,12 +1244,183 @@
 
     loadStatus();
     loadAudit();
+    loadMetrics();
     setInterval(() => {
       if (document.getElementById("auto-refresh").checked) {
         loadStatus();
+        if (state.view === "metrics") loadMetrics();
         if (state.view === "diagnostics") loadLogs();
       }
-    }, 3000);
+    }, 2000);
+  }
+
+  function renderSvgLines(containerId, series, lines, unit) {
+    const el = document.getElementById(containerId);
+    if (!el) return;
+    if (!series || series.length < 2) {
+      el.innerHTML = `<div class="empty-cell" style="padding:70px 0;">采样中（等待至少 2 秒数据）...</div>`;
+      return;
+    }
+    const W = Math.max(360, Math.round(el.clientWidth || 560));
+    const H = Math.max(160, Math.round(el.clientHeight || 190));
+    const padL = 52, padR = 14, padT = 12, padB = 24;
+    let maxV = 0.001;
+    for (const p of series) {
+      for (const ln of lines) {
+        const v = Number(p[ln.key] || 0);
+        if (v > maxV) maxV = v;
+      }
+    }
+    maxV = maxV * 1.15;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const grid = [0, 0.25, 0.5, 0.75, 1]
+      .map((f) => {
+        const y = padT + plotH * (1 - f);
+        const val = maxV * f;
+        const lbl = val >= 1000 ? (val / 1000).toFixed(1) + "k" : val >= 10 ? val.toFixed(0) : val.toFixed(2);
+        return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+          <text x="${padL - 6}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" font-size="10" fill="#6b7280" font-family="monospace">${lbl}${unit}</text>`;
+      })
+      .join("");
+    const paths = lines
+      .map((ln) => {
+        const pts = series
+          .map((p, idx) => {
+            const x = padL + (idx / (series.length - 1)) * plotW;
+            const y = padT + plotH * (1 - Math.min(1, Number(p[ln.key] || 0) / maxV));
+            return `${x.toFixed(1)},${y.toFixed(1)}`;
+          })
+          .join(" ");
+        const sw = ln.width || 2;
+        const da = ln.dash ? ` stroke-dasharray="${ln.dash}"` : "";
+        return `<polyline fill="none" stroke="${ln.color}" stroke-width="${sw}"${da} stroke-linejoin="round" points="${pts}" />`;
+      })
+      .join("");
+    const t0 = new Date(series[0].ts_ms).toLocaleTimeString("zh-CN", { hour12: false });
+    const t1 = new Date(series[series.length - 1].ts_ms).toLocaleTimeString("zh-CN", { hour12: false });
+    el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:100%;display:block;">
+      ${grid}
+      ${paths}
+      <text x="${padL}" y="${H - 6}" font-size="10" fill="#6b7280" font-family="monospace">${t0}</text>
+      <text x="${W - padR}" y="${H - 6}" text-anchor="end" font-size="10" fill="#6b7280" font-family="monospace">${t1}</text>
+    </svg>`;
+  }
+
+  let metricsRange = "2m";
+  window.setMetricsRange = function (r) {
+    metricsRange = r;
+    document.querySelectorAll(".met-range-btn").forEach((btn) => {
+      const active = btn.getAttribute("data-range") === r;
+      btn.classList.toggle("btn-primary", active);
+      btn.classList.toggle("btn-secondary", !active);
+    });
+    const titleEl = document.getElementById("met-qps-title");
+    if (titleEl) titleEl.textContent = `Meta 实时 QPS 趋势 (最近 ${r})`;
+    loadMetrics();
+  };
+
+  async function loadMetrics() {
+    try {
+      const d = await apiJson(`/api/metrics?range=${encodeURIComponent(metricsRange)}`);
+      const series = d.series || [];
+      const hInfo = document.getElementById("met-history-info");
+      if (hInfo && typeof d.history_points === "number") {
+        const secs = d.history_points;
+        const fmtDur = secs >= 3600
+          ? `${(secs / 3600).toFixed(1)}h`
+          : secs >= 60
+          ? `${Math.floor(secs / 60)}m${secs % 60}s`
+          : `${secs}s`;
+        hInfo.textContent = `历史已存 ${fmtDur} / 24h · 落盘持久化 (${series.length} 点)`;
+      }
+      const last = series.length ? series[series.length - 1] : null;
+      if (last) {
+        document.getElementById("met-write-qps").textContent = Math.round(last.write_qps).toLocaleString();
+        document.getElementById("met-read-qps").textContent = Math.round(last.read_qps).toLocaleString();
+        document.getElementById("met-del-qps").textContent = `Del ${last.delete_qps.toFixed(1)}/s`;
+        document.getElementById("met-list-qps").textContent = `List ${last.list_qps.toFixed(1)}/s`;
+        document.getElementById("met-raft-lat").textContent = `Raft Commit: ${last.raft_commit_ms.toFixed(2)} ms`;
+        document.getElementById("met-err-qps").textContent = `Errors: ${last.err_qps.toFixed(1)}/s`;
+        document.getElementById("met-active-blobs").textContent = last.active_blobs.toLocaleString();
+        document.getElementById("met-open-blobs").textContent = `Open ${last.open_blobs}`;
+        document.getElementById("met-trash-blobs").textContent = last.trash_blobs.toLocaleString();
+      }
+      document.getElementById("met-trash-ttl").textContent = `TTL ${Math.round((d.trash_ttl_ms || 0) / 1000)}s`;
+
+      renderSvgLines("chart-qps", series, [
+        { key: "write_qps", color: "#2563eb", width: 2.2 },
+        { key: "read_qps", color: "#16a34a", width: 2.6 },
+        { key: "delete_qps", color: "#9333ea", width: 2.0, dash: "5,3" },
+      ], "");
+      renderSvgLines("chart-lat", series, [
+        { key: "raft_commit_ms", color: "#d97706", width: 2.2 },
+      ], "ms");
+      renderSvgLines("chart-meta-ops", series, [
+        { key: "meta_create_ms", color: "#2563eb", width: 2.0 },
+        { key: "meta_commit_ms", color: "#0891b2", width: 2.0 },
+        { key: "meta_get_ms", color: "#16a34a", width: 2.2 },
+        { key: "meta_del_ms", color: "#9333ea", width: 1.8, dash: "5,3" },
+        { key: "meta_rename_ms", color: "#ea580c", width: 1.8, dash: "3,3" },
+      ], "ms");
+      renderSvgLines("chart-ds-bw", series, [
+        { key: "ds_write_mb_s", color: "#2563eb", width: 2.2 },
+        { key: "ds_read_mb_s", color: "#16a34a", width: 2.2 },
+      ], "M");
+      renderSvgLines("chart-ds-lat", series, [
+        { key: "ds_append_ms", color: "#2563eb", width: 2.0 },
+        { key: "ds_read_ms", color: "#16a34a", width: 2.0 },
+        { key: "ds_sync_ms", color: "#d97706", width: 2.2 },
+        { key: "ds_delete_ms", color: "#9333ea", width: 1.8, dash: "5,3" },
+      ], "ms");
+
+      const opsBody = document.getElementById("met-ops-tbody");
+      if (opsBody && d.meta_ops) {
+        const mo = d.meta_ops;
+        const cell = (q, ms) => `<td class="mono"><strong>${ms.toFixed(2)} ms</strong><br><span style="color:var(--text-muted);font-size:11px">${q.toFixed(1)} /s</span></td>`;
+        opsBody.innerHTML = `<tr>
+          ${cell(mo.create_qps, mo.create_ms)}
+          ${cell(mo.commit_qps, mo.commit_ms)}
+          ${cell(mo.get_qps, mo.get_ms)}
+          ${cell(mo.del_qps, mo.del_ms)}
+          ${cell(mo.rename_qps, mo.rename_ms)}
+          ${cell(mo.restore_qps, mo.restore_ms)}
+          ${cell(mo.list_qps, mo.list_ms)}
+        </tr>`;
+      }
+
+      const dsBody = document.getElementById("met-ds-tbody");
+      if (dsBody && Array.isArray(d.dservers) && d.dservers.length) {
+        dsBody.innerHTML = d.dservers
+          .map((n) => `<tr>
+            <td class="mono"><strong>node${n.node_id}</strong> <span style="color:var(--text-muted);font-size:11px">(${n.rack} · ${n.disk_count}盘 · ${(n.rss_mb || 0).toFixed(0)} MiB)</span></td>
+            <td class="mono" style="color:#2563eb;font-weight:600">${n.write_mb_s.toFixed(1)} MiB/s</td>
+            <td class="mono" style="color:#16a34a;font-weight:600">${n.read_mb_s.toFixed(1)} MiB/s</td>
+            <td class="mono">${n.append_qps.toFixed(0)}/s · <strong>${n.append_ms.toFixed(2)} ms</strong></td>
+            <td class="mono">${n.read_qps.toFixed(0)}/s · <strong>${n.read_ms.toFixed(2)} ms</strong></td>
+            <td class="mono">${n.sync_qps.toFixed(0)}/s · <strong>${n.sync_ms.toFixed(2)} ms</strong></td>
+            <td class="mono">${n.create_ms.toFixed(2)} / ${n.seal_ms.toFixed(2)} ms</td>
+            <td class="mono">${n.delete_qps.toFixed(0)}/s · ${n.delete_ms.toFixed(2)} ms</td>
+          </tr>`)
+          .join("");
+      }
+
+      const tbody = document.getElementById("met-shard-tbody");
+      if (tbody && Array.isArray(d.shards)) {
+        tbody.innerHTML = d.shards
+          .map((s) => `<tr>
+            <td class="mono"><strong>Shard ${s.shard_id}</strong></td>
+            <td class="mono">${s.write_qps.toFixed(1)} /s</td>
+            <td class="mono">${s.read_qps.toFixed(1)} /s</td>
+            <td class="mono">${s.list_qps.toFixed(1)} /s</td>
+            <td class="mono">${s.delete_qps.toFixed(1)} /s</td>
+            <td class="mono">${s.raft_commit_ms.toFixed(2)} ms</td>
+            <td class="mono">${s.active_blobs} / ${s.open_blobs} / ${s.trash_blobs}</td>
+            <td class="mono">${s.write_ops} / ${s.read_ops} / ${s.err_ops}</td>
+          </tr>`)
+          .join("");
+      }
+    } catch (_) {}
   }
 
   init();

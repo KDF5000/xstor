@@ -6,4 +6,5 @@ edition.workspace = true
 [dependencies]
 tokio.workspace = true
 xstor-core.workspace = true
+xstor-utcp.workspace = true
 xstor-cluster.workspace = true

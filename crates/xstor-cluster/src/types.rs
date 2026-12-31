@@ -174,3 +174,36 @@ pub struct GcTask {
     /// Flattened list of all physical chunk replicas across all stripes of the expired Blob.
     pub replicas: Vec<ReplicaLoc>,
 }
+
+/// Real-time observability counters exported by each `MetaShardServer` (`MetaOp::GetMetrics`).
+#[derive(Debug, Clone, Default)]
+pub struct MetaShardMetrics {
+    pub shard_id: MetaShardId,
+    pub is_leader: bool,
+    pub epoch: u64,
+    pub active_blobs: u64,
+    pub open_blobs: u64,
+    pub trash_blobs: u64,
+    pub read_ops: u64,
+    pub write_ops: u64,
+    pub list_ops: u64,
+    pub delete_ops: u64,
+    pub err_ops: u64,
+    pub raft_commit_batches: u64,
+    pub raft_commit_us_sum: u64,
+    // Fine-grained per-operation counters & cumulative server-side latency (microseconds)
+    pub create_ops: u64,
+    pub create_us_sum: u64,
+    pub commit_ops: u64,
+    pub commit_us_sum: u64,
+    pub get_ops: u64,
+    pub get_us_sum: u64,
+    pub del_ops: u64,
+    pub del_us_sum: u64,
+    pub rename_ops: u64,
+    pub rename_us_sum: u64,
+    pub restore_ops: u64,
+    pub restore_us_sum: u64,
+    pub list_lat_ops: u64,
+    pub list_us_sum: u64,
+}
