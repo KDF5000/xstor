@@ -1,0 +1,228 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 800" width="1200" height="800" role="img" aria-label="xstor System Architecture">
+  <defs>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0d9488"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#d97706"/>
+    </marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#7c3aed"/>
+    </marker>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#475569"/>
+    </marker>
+    <filter id="card-shadow" x="-2%" y="-4%" width="104%" height="112%">
+      <feDropShadow dx="0" dy="1" stdDeviation="1.5" flood-color="#0f172a" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+
+  <!-- Background Canvas -->
+  <rect x="0" y="0" width="1200" height="800" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- Header & Legend -->
+  <text x="36" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#0f172a">xstor — Colossus-Style Distributed NVMe Storage Architecture</text>
+  <text x="36" y="57" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#64748b">Decoupled Control / Metadata / Direct Data Plane · Mellanox mlx5 Kernel-Bypass uTCP · Heterogeneous NVMe Engine</text>
+
+  <!-- Legend (Top Right) -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#334155">
+    <line x1="765" y1="32" x2="791" y2="32" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+    <text x="798" y="36">Data Path (uTCP)</text>
+
+    <line x1="905" y1="32" x2="931" y2="32" stroke="#0d9488" stroke-width="2.2" marker-end="url(#arrow-teal)"/>
+    <text x="938" y="36">Metadata RPC</text>
+
+    <line x1="1032" y1="32" x2="1058" y2="32" stroke="#d97706" stroke-width="2" stroke-dasharray="4,3" marker-end="url(#arrow-amber)"/>
+    <text x="1065" y="36">Control / GC</text>
+
+    <line x1="765" y1="52" x2="791" y2="52" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrow-purple)"/>
+    <text x="798" y="56">Raft Replication / WAL</text>
+
+    <line x1="935" y1="52" x2="961" y2="52" stroke="#475569" stroke-width="2" marker-end="url(#arrow-slate)"/>
+    <text x="968" y="56">Direct NVMe / NIC I/O</text>
+  </g>
+
+  <line x1="36" y1="70" x2="1164" y2="70" stroke="#e2e8f0" stroke-width="1"/>
+
+  <!-- ====================================================================== -->
+  <!-- LAYER 1: CLIENTS & OPERATIONS                                          -->
+  <!-- ====================================================================== -->
+  <rect x="36" y="84" width="1128" height="92" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="52" y="104" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.8" fill="#475569">CLIENT &amp; OPERATIONS LAYER</text>
+
+  <!-- Card: BlobClient SDK -->
+  <rect x="52" y="114" width="346" height="50" rx="7" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2" filter="url(#card-shadow)"/>
+  <text x="225" y="135" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">BlobClient SDK</text>
+  <text x="225" y="153" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#475569">Write Lease · ForceOpen · Idempotency · Auto Failover</text>
+
+  <!-- Card: xstor-ctl CLI -->
+  <rect x="427" y="114" width="346" height="50" rx="7" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2" filter="url(#card-shadow)"/>
+  <text x="600" y="135" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">xstor-ctl CLI &amp; Bench</text>
+  <text x="600" y="153" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#475569">Cluster Admin · bench-meta · bench-disk · 4KiB Soak</text>
+
+  <!-- Card: Web Ops Console -->
+  <rect x="802" y="114" width="346" height="50" rx="7" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2" filter="url(#card-shadow)"/>
+  <text x="975" y="135" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">Web Ops Console (:18080)</text>
+  <text x="975" y="153" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#475569">Real-Time QPS/IOPS · 24h CSV · Prometheus /metrics</text>
+
+  <!-- ====================================================================== -->
+  <!-- LAYER 2: CONTROL PLANE (LEFT) & METADATA PLANE (CENTER)                -->
+  <!-- ====================================================================== -->
+
+  <!-- Control Plane Container (x=36..396, center=216) -->
+  <rect x="36" y="218" width="360" height="200" rx="10" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.2"/>
+  <text x="52" y="238" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.8" fill="#b45309">CONTROL PLANE</text>
+
+  <!-- Root Raft Card -->
+  <rect x="52" y="250" width="328" height="70" rx="7" fill="#ffffff" stroke="#fbbf24" stroke-width="1.2" filter="url(#card-shadow)"/>
+  <text x="216" y="272" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">Root Raft Cluster (5-Node raft-rs)</text>
+  <text x="216" y="291" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#475569">ClusterView · Rack-Aware Placement</text>
+  <text x="216" y="307" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#475569">Homogeneous Shard Scheduling · Disk Health</text>
+
+  <!-- Custodian Card -->
+  <rect x="52" y="334" width="328" height="70" rx="7" fill="#ffffff" stroke="#fbbf24" stroke-width="1.2" filter="url(#card-shadow)"/>
+  <text x="216" y="356" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">Custodian (Active / Standby Lease)</text>
+  <text x="216" y="375" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#475569">Per-Disk Parallel Async GC · Trash Expiration</text>
+  <text x="216" y="391" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#475569">Background Scrubbing · Failed-Disk Auto Repair</text>
+
+  <!-- Metadata Plane Container (x=460..1040, w=580, center=750) -->
+  <rect x="460" y="218" width="580" height="200" rx="10" fill="#f0fdfa" stroke="#14b8a6" stroke-width="1.2"/>
+  <text x="476" y="238" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.8" fill="#0f766e">METADATA PLANE (RANGE-SHARDED 3-REPLICA RAFT)</text>
+
+  <!-- Meta-Shard 0 (x=476..738, w=262, center=607) -->
+  <rect x="476" y="250" width="262" height="114" rx="7" fill="#ffffff" stroke="#2dd4bf" stroke-width="1.2" filter="url(#card-shadow)"/>
+  <rect x="476" y="250" width="262" height="26" rx="7" fill="#ccfbf1"/>
+  <rect x="476" y="268" width="262" height="8" fill="#ccfbf1"/>
+  <text x="607" y="268" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#115e59">Meta-Shard 0  [ .. k )</text>
+  <text x="607" y="294" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#334155">AIMD Group-Commit (Target 800µs)</text>
+  <text x="607" y="312" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#334155">Commit-Before-Apply · Per-Key Latch</text>
+  <text x="607" y="330" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#334155">16-Way Parallel FSM · CoW Checkpoint</text>
+  <text x="607" y="348" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#64748b">1 Leader + 2 Followers (Raft over uTCP)</text>
+
+  <!-- Meta-Shard 1 (x=762..1024, w=262, center=893) -->
+  <rect x="762" y="250" width="262" height="114" rx="7" fill="#ffffff" stroke="#2dd4bf" stroke-width="1.2" filter="url(#card-shadow)"/>
+  <rect x="762" y="250" width="262" height="26" rx="7" fill="#ccfbf1"/>
+  <rect x="762" y="268" width="262" height="8" fill="#ccfbf1"/>
+  <text x="893" y="268" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#115e59">Meta-Shard 1  [ k .. )</text>
+  <text x="893" y="294" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#334155">Atomic Same-Shard Rename</text>
+  <text x="893" y="312" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#334155">Trash Recycle Bin (Configurable TTL)</text>
+  <text x="893" y="330" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#334155">Placement Dict · Delta WAL</text>
+  <text x="893" y="348" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#64748b">1 Leader + 2 Followers (Raft over uTCP)</text>
+
+  <!-- Raft Replication Strip inside Meta Plane -->
+  <rect x="476" y="376" width="548" height="28" rx="6" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1"/>
+  <text x="750" y="394" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#5b21b6">tikv/raft-rs Consensus · Peer Replication over uTCP · Majority Quorum + NVMe FUA WAL</text>
+
+  <!-- ====================================================================== -->
+  <!-- LAYER 3: DATA PLANE (UNIFIED xstor-server D-SERVERS)                   -->
+  <!-- ====================================================================== -->
+  <rect x="36" y="460" width="1128" height="212" rx="10" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="52" y="480" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.8" fill="#1d4ed8">DATA PLANE — UNIFIED xstor-server D-SERVERS (5-NODE STORAGE POOL)</text>
+
+  <!-- Sub-tier 3A: xstor-utcp Transport -->
+  <rect x="52" y="492" width="1096" height="72" rx="8" fill="#ffffff" stroke="#60a5fa" stroke-width="1.2" filter="url(#card-shadow)"/>
+  <rect x="52" y="492" width="176" height="72" rx="8" fill="#dbeafe"/>
+  <rect x="218" y="492" width="10" height="72" fill="#dbeafe"/>
+  <text x="140" y="523" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#1e3a8a">xstor-utcp</text>
+  <text x="140" y="542" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#1d4ed8">Kernel-Bypass Transport</text>
+
+  <!-- utcp sub-cards -->
+  <rect x="242" y="502" width="286" height="52" rx="6" fill="#f8fafc" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="385" y="523" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0f172a">Mellanox mlx5 Bifurcated Driver</text>
+  <text x="385" y="541" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">IBV_QPT_RAW_PACKET · HW Flow Steering</text>
+
+  <rect x="544" y="502" width="286" height="52" rx="6" fill="#f8fafc" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="687" y="523" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0f172a">Hybrid Poll + MSI-X Interrupt</text>
+  <text x="687" y="541" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">ibv_comp_channel · Zero-Syscall Hot Burst</text>
+
+  <rect x="846" y="502" width="286" height="52" rx="6" fill="#f8fafc" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="989" y="523" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0f172a">Zero-Copy RPC Framing</text>
+  <text x="989" y="541" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">Pre-Framed ReadChunk · pkt_pool Recycling</text>
+
+  <!-- Internal flow arrows: xstor-utcp -> MultiDiskStore -->
+  <line x1="385" y1="564" x2="385" y2="582" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+  <line x1="687" y1="564" x2="687" y2="582" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+  <line x1="989" y1="564" x2="989" y2="582" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+
+  <!-- Sub-tier 3B: Storage Engine -->
+  <rect x="52" y="586" width="1096" height="72" rx="8" fill="#ffffff" stroke="#60a5fa" stroke-width="1.2" filter="url(#card-shadow)"/>
+  <rect x="52" y="586" width="176" height="72" rx="8" fill="#dbeafe"/>
+  <rect x="218" y="586" width="10" height="72" fill="#dbeafe"/>
+  <text x="140" y="617" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#1e3a8a">MultiDiskStore</text>
+  <text x="140" y="636" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#1d4ed8">xstor-engine · xstor-io</text>
+
+  <!-- engine sub-cards -->
+  <rect x="242" y="596" width="286" height="52" rx="6" fill="#f8fafc" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="385" y="617" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0f172a">ChunkStore (1× NVMe FUA)</text>
+  <text x="385" y="635" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">64B Inline Log · Zero fdatasync · Crash-Safe</text>
+
+  <rect x="544" y="596" width="286" height="52" rx="6" fill="#f8fafc" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="687" y="617" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0f172a">Dual-Arena Allocator</text>
+  <text x="687" y="635" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">SmallSlab + LargeExtent · &gt;=1MiB TRIM</text>
+
+  <rect x="846" y="596" width="286" height="52" rx="6" fill="#f8fafc" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="989" y="617" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0f172a">Lock-Free I/O &amp; Checksum</text>
+  <text x="989" y="635" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">Thread-Local io_uring · SPDK · SSE4.2 CRC32C</text>
+
+  <!-- ====================================================================== -->
+  <!-- LAYER 4: BARE-METAL HARDWARE                                           -->
+  <!-- ====================================================================== -->
+  <rect x="36" y="710" width="1128" height="68" rx="10" fill="#0f172a"/>
+  <text x="52" y="730" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#94a3b8">BARE-METAL HARDWARE LAYER</text>
+
+  <!-- HW 1 -->
+  <rect x="52" y="738" width="346" height="28" rx="5" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+  <text x="225" y="756" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#f1f5f9">100GbE Mellanox ConnectX-6 DX (Bifurcated)</text>
+
+  <!-- HW 2 -->
+  <rect x="427" y="738" width="346" height="28" rx="5" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+  <text x="600" y="756" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#f1f5f9">Raw NVMe SSDs (spdk-nvme · raw-uring)</text>
+
+  <!-- HW 3 -->
+  <rect x="802" y="738" width="346" height="28" rx="5" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+  <text x="975" y="756" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#f1f5f9">File NVMe SSDs (ext4-direct · O_DIRECT)</text>
+
+  <!-- ====================================================================== -->
+  <!-- CLEAN ORTHOGONAL CONNECTORS (ZERO CROSSINGS)                           -->
+  <!-- ====================================================================== -->
+
+  <!-- 1. Clients -> Control Plane (Topology / Admin) -->
+  <line x1="216" y1="176" x2="216" y2="214" stroke="#d97706" stroke-width="2" stroke-dasharray="4,3" marker-end="url(#arrow-amber)"/>
+  <rect x="126" y="185" width="180" height="19" rx="9.5" fill="#ffffff" stroke="#fde68a" stroke-width="1"/>
+  <text x="216" y="198" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#b45309">Topology · Cluster Admin</text>
+
+  <!-- 2. Clients -> Metadata Plane (Open / Commit / Get / List / Rename / Delete) -->
+  <line x1="750" y1="176" x2="750" y2="214" stroke="#0d9488" stroke-width="2.2" marker-end="url(#arrow-teal)"/>
+  <rect x="615" y="185" width="270" height="19" rx="9.5" fill="#ffffff" stroke="#99f6e4" stroke-width="1"/>
+  <text x="750" y="198" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#0f766e">Open · Commit · Get · List · Rename · Delete</text>
+
+  <!-- 3. Clients -> Data Plane DIRECT CORRIDOR (Right Side, Zero Crossing!) -->
+  <line x1="1104" y1="176" x2="1104" y2="456" stroke="#2563eb" stroke-width="2.6" marker-end="url(#arrow-blue)"/>
+  <rect x="1055" y="294" width="98" height="44" rx="8" fill="#ffffff" stroke="#93c5fd" stroke-width="1.2"/>
+  <text x="1104" y="313" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#1d4ed8">Direct Data</text>
+  <text x="1104" y="328" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#2563eb">uTCP / mlx5</text>
+
+  <!-- 4. Control Plane <-> Metadata Plane (Reconciler / Trash GC, 64px gap x=396..460, center=428) -->
+  <line x1="396" y1="286" x2="456" y2="286" stroke="#d97706" stroke-width="2" stroke-dasharray="4,3" marker-end="url(#arrow-amber)"/>
+  <line x1="460" y1="368" x2="400" y2="368" stroke="#d97706" stroke-width="2" stroke-dasharray="4,3" marker-end="url(#arrow-amber)"/>
+  <text x="428" y="277" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#b45309">Schedule</text>
+  <text x="428" y="384" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#b45309">Trash GC</text>
+
+  <!-- 5. Control Plane (Custodian) -> Data Plane (BatchDelete / Repair) -->
+  <line x1="216" y1="418" x2="216" y2="456" stroke="#d97706" stroke-width="2" stroke-dasharray="4,3" marker-end="url(#arrow-amber)"/>
+  <rect x="110" y="427" width="212" height="19" rx="9.5" fill="#ffffff" stroke="#fde68a" stroke-width="1"/>
+  <text x="216" y="440" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#b45309">BatchDeleteChunks · Chunk Repair</text>
+
+  <!-- 6. Metadata Plane -> Data Plane (Raft WAL + Checkpoint Persistence) -->
+  <line x1="750" y1="418" x2="750" y2="456" stroke="#7c3aed" stroke-width="2.2" marker-end="url(#arrow-purple)"/>
+  <rect x="615" y="427" width="270" height="19" rx="9.5" fill="#ffffff" stroke="#ddd6fe" stroke-width="1"/>
+  <text x="750" y="440" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#6d28d9">Raft WAL · CoW Checkpoint · Homogeneous Disk</text>
+
+  <!-- 7. Data Plane -> Hardware Layer (3 clean vertical drops) -->
+  <line x1="225" y1="672" x2="225" y2="706" stroke="#475569" stroke-width="2" marker-end="url(#arrow-slate)"/>
+  <line x1="600" y1="672" x2="600" y2="706" stroke="#475569" stroke-width="2" marker-end="url(#arrow-slate)"/>
+  <line x1="975" y1="672" x2="975" y2="706" stroke="#475569" stroke-width="2" marker-end="url(#arrow-slate)"/>
+</svg>

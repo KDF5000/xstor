@@ -6,41 +6,9 @@
 
 ## System Architecture
 
-```mermaid
-flowchart TB
-    subgraph Clients["Clients & Operations"]
-        SDK["BlobClient SDK<br/>(Failover / Idempotency / Lease / ForceOpen)"]
-        CLI["xstor-ctl CLI<br/>(bench-meta / bench-disk / soak)"]
-        WEB["Web Ops Console (:18080)<br/>(24h Metrics CSV / Prometheus / Mobile UI)"]
-    end
-
-    subgraph Control["Control Plane (5-Node Root Raft)"]
-        ROOT["Root Raft Cluster (tikv/raft-rs)<br/>ClusterView · Homogeneous Meta-Shard Scheduling · Disk Health"]
-        CUST["Custodian (Active / Standby Lease)<br/>Batched Parallel Async GC · Scrubbing · Self-Healing Repair"]
-    end
-
-    subgraph Meta["Metadata Plane (Range-Sharded 3-Replica Raft)"]
-        MS0["Meta-Shard 0 [..k)<br/>AIMD Adaptive Group-Commit (Target 800µs)<br/>Commit-Before-Apply · 16-Way Parallel FSM · CoW Checkpoint"]
-        MS1["Meta-Shard 1 [k..)<br/>Placement Dictionary Compression · Trash Recycle Bin<br/>Same-Shard Atomic Rename · uTCP/TCP Raft Replication"]
-    end
-
-    subgraph Data["Data Plane (Unified xstor-server D-Servers)"]
-        NET["xstor-utcp Transport<br/>Mellanox mlx5 Bifurcated Driver (IBV_QPT_RAW_PACKET + HW Flow Steering)<br/>Hybrid Poll + MSI-X Interrupt · Zero-Copy Framing · Packet Buffer Pool"]
-        ENG["MultiDiskStore / ChunkStore<br/>1× NVMe FUA Self-Describing Inline Log · Dual-Arena Allocator<br/>Lock-Free Thread-Local io_uring (Fixed FD) · SPDK Qpair · SSE4.2 CRC32C"]
-        NVME[("Heterogeneous NVMe SSDs<br/>spdk-nvme · raw-uring · ext4-direct")]
-    end
-
-    SDK --> ROOT
-    SDK --> MS0 & MS1
-    SDK --> NET
-    CLI --> ROOT & MS0 & NET
-    WEB --> ROOT & MS0 & MS1 & NET
-    CUST --> ROOT & MS0 & MS1 & NET
-    ROOT -. "Reconciler" .-> MS0 & MS1
-    MS0 & MS1 --> ENG
-    NET --> ENG
-    ENG --> NVME
-```
+<p align="center">
+  <img src="docs/architecture.svg" alt="xstor System Architecture" width="100%" />
+</p>
 
 ---
 
