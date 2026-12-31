@@ -15,6 +15,7 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use xstor_core::{crc32c, ChunkId, Result, XstorError};
 use xstor_engine::ChunkStore;
@@ -668,6 +669,48 @@ struct LsmLevels {
     l1: Vec<Arc<SstReader>>,
 }
 
+/// Token-Bucket bandwidth rate limiter for background L0 -> L1 compaction I/O
+/// (prevents compaction bursts from saturating the Meta NVMe disk or spiking Raft WAL latency).
+struct CompactRateLimiter {
+    bytes_per_sec: f64,
+    burst: f64,
+    state: Mutex<(f64, Instant)>,
+}
+
+impl CompactRateLimiter {
+    fn new(mb_per_sec: u64) -> Self {
+        let bps = (mb_per_sec as f64) * 1024.0 * 1024.0;
+        let burst = (bps * 0.25).max(256.0 * 1024.0);
+        Self {
+            bytes_per_sec: bps,
+            burst,
+            state: Mutex::new((burst, Instant::now())),
+        }
+    }
+
+    fn consume(&self, bytes: usize) {
+        if self.bytes_per_sec <= 0.0 || bytes == 0 {
+            return;
+        }
+        let need = bytes as f64;
+        loop {
+            let sleep_dur = {
+                let mut g = self.state.lock().unwrap();
+                let now = Instant::now();
+                let dt = now.saturating_duration_since(g.1).as_secs_f64();
+                g.0 = (g.0 + dt * self.bytes_per_sec).min(self.burst);
+                g.1 = now;
+                if g.0 >= need {
+                    g.0 -= need;
+                    return;
+                }
+                Duration::from_secs_f64(((need - g.0) / self.bytes_per_sec).min(0.05))
+            };
+            std::thread::sleep(sleep_dur);
+        }
+    }
+}
+
 /// Per-Meta-Shard ChunkStore-backed LSM-Tree engine.
 pub struct MetaLsmEngine {
     shard_id: MetaShardId,
@@ -675,6 +718,8 @@ pub struct MetaLsmEngine {
     has_ssts: AtomicBool,
     next_sst_id: AtomicU64,
     cache: BlockCache,
+    compact_lock: Mutex<()>,
+    compact_limiter: CompactRateLimiter,
 }
 
 impl MetaLsmEngine {
@@ -683,6 +728,10 @@ impl MetaLsmEngine {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(64);
+        let compact_mb_s = std::env::var("XSTOR_COMPACT_MAX_MB_S")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(100);
         Self {
             shard_id,
             levels: RwLock::new(LsmLevels {
@@ -692,12 +741,19 @@ impl MetaLsmEngine {
             has_ssts: AtomicBool::new(false),
             next_sst_id: AtomicU64::new(1),
             cache: BlockCache::new(cache_mb * 1024 * 1024),
+            compact_lock: Mutex::new(()),
+            compact_limiter: CompactRateLimiter::new(compact_mb_s),
         }
     }
 
     #[inline]
     pub fn has_sstables(&self) -> bool {
         self.has_ssts.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn l0_len(&self) -> usize {
+        self.levels.read().unwrap().l0.len()
     }
 
     pub fn stats(&self) -> (usize, usize, u64, u64) {
@@ -765,10 +821,14 @@ impl MetaLsmEngine {
         Ok(Some(meta))
     }
 
-    /// Streaming K-way Leveled Compaction (L0 + L1 -> fresh non-overlapping L1 SSTables).
-    /// Drops overwritten versions and tombstones, and deletes obsolete SSTable Chunks!
+    /// Streaming Range-Overlap Leveled Compaction (L0 + Overlapping L1 ONLY -> fresh L1 SSTables).
+    /// - Leaves non-overlapping L1 SSTables 100% untouched (zero unnecessary write amplification!).
+    /// - Rate-limited via `CompactRateLimiter` (`XSTOR_COMPACT_MAX_MB_S`) so foreground Raft WAL
+    ///   never sees I/O starvation.
+    /// - Drops overwritten versions and tombstones, and deletes obsolete SSTable Chunks!
     pub fn maybe_compact(&self, store: &ChunkStore, force: bool) -> Result<bool> {
-        let (l0_snap, l1_snap) = {
+        let _compact_guard = self.compact_lock.lock().unwrap();
+        let (l0_snap, overlapping_l1) = {
             let g = self.levels.read().unwrap();
             if !force && g.l0.len() < L0_COMPACTION_TRIGGER {
                 return Ok(false);
@@ -776,13 +836,35 @@ impl MetaLsmEngine {
             if g.l0.is_empty() {
                 return Ok(false);
             }
-            (g.l0.clone(), g.l1.clone())
+            let l0_min = g
+                .l0
+                .iter()
+                .map(|s| s.meta.min_key.as_str())
+                .min()
+                .unwrap_or("");
+            let l0_max = g
+                .l0
+                .iter()
+                .map(|s| s.meta.max_key.as_str())
+                .max()
+                .unwrap_or("");
+            // Pick ONLY L1 SSTables whose `[min_key, max_key]` overlaps `[l0_min, l0_max]`!
+            let overlapping: Vec<Arc<SstReader>> = g
+                .l1
+                .iter()
+                .filter(|s| {
+                    !(s.meta.max_key.as_str() < l0_min || s.meta.min_key.as_str() > l0_max)
+                })
+                .cloned()
+                .collect();
+            (g.l0.clone(), overlapping)
         };
 
-        let mut cursors: Vec<(usize, SstCursor<'_>)> = Vec::with_capacity(l0_snap.len() + l1_snap.len());
-        // L1 gets lower ranks (older), L0 gets higher ranks (newer -> wins on tie!).
+        let mut cursors: Vec<(usize, SstCursor<'_>)> =
+            Vec::with_capacity(l0_snap.len() + overlapping_l1.len());
+        // Overlapping L1 gets lower ranks (older), L0 gets higher ranks (newer -> wins on tie!).
         let mut rank = 0usize;
-        for sst in &l1_snap {
+        for sst in &overlapping_l1 {
             cursors.push((rank, SstCursor::new(Arc::clone(sst), store, &self.cache, None)?));
             rank += 1;
         }
@@ -803,9 +885,10 @@ impl MetaLsmEngine {
             }
         }
 
-        let mut new_l1: Vec<Arc<SstReader>> = Vec::new();
+        let mut compacted_l1: Vec<Arc<SstReader>> = Vec::new();
         let mut cur_builder: Option<SstBuilder<'_>> = None;
         let mut last_emitted_key: Option<String> = None;
+        let mut throttled_bytes = 0usize;
 
         while let Some(item) = heap.pop() {
             // Advance the popped cursor before processing.
@@ -835,32 +918,49 @@ impl MetaLsmEngine {
                 let sst_id = self.next_sst_id.fetch_add(1, Ordering::Relaxed);
                 cur_builder = Some(SstBuilder::create(store, self.shard_id, sst_id, 1)?);
             }
+            let entry_bytes = item.key.len()
+                + match &item.val {
+                    LsmValue::Put(v) => v.len() + 9,
+                    LsmValue::Tombstone => 9,
+                };
             let b = cur_builder.as_mut().unwrap();
             b.add(&item.key, &item.val)?;
+            throttled_bytes += entry_bytes;
+            if throttled_bytes >= 64 * 1024 {
+                self.compact_limiter.consume(throttled_bytes);
+                throttled_bytes = 0;
+            }
             if b.written_bytes() as usize >= L1_TARGET_SST_BYTES {
                 if let Some(reader) = cur_builder.take().unwrap().finish()? {
-                    new_l1.push(reader);
+                    compacted_l1.push(reader);
                 }
             }
         }
+        if throttled_bytes > 0 {
+            self.compact_limiter.consume(throttled_bytes);
+        }
         if let Some(b) = cur_builder.take() {
             if let Some(reader) = b.finish()? {
-                new_l1.push(reader);
+                compacted_l1.push(reader);
             }
         }
 
-        // Atomically install compacted L1, preserving any concurrent L0 flushed during compaction!
+        // Atomically install compacted L1, preserving untouched L1 SSTables AND any concurrent L0!
         let compacted_l0_ids: std::collections::HashSet<u64> =
             l0_snap.iter().map(|s| s.meta.sst_id).collect();
+        let compacted_l1_ids: std::collections::HashSet<u64> =
+            overlapping_l1.iter().map(|s| s.meta.sst_id).collect();
         let old_chunks: Vec<ChunkId> = l0_snap
             .iter()
-            .chain(l1_snap.iter())
+            .chain(overlapping_l1.iter())
             .map(|s| s.meta.chunk_id)
             .collect();
         {
             let mut g = self.levels.write().unwrap();
             g.l0.retain(|s| !compacted_l0_ids.contains(&s.meta.sst_id));
-            g.l1 = new_l1;
+            g.l1.retain(|s| !compacted_l1_ids.contains(&s.meta.sst_id));
+            g.l1.extend(compacted_l1);
+            g.l1.sort_by(|a, b| a.meta.min_key.cmp(&b.meta.min_key));
             self.has_ssts
                 .store(!g.l0.is_empty() || !g.l1.is_empty(), Ordering::Release);
         }
@@ -1145,6 +1245,66 @@ mod tests {
             Some(LsmValue::Put(b"v3-499".to_vec()))
         );
         assert_eq!(lsm2.get(&store, "bkt/key-00005").unwrap(), None);
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_lsm_range_overlap_partial_compaction() {
+        let (store, path) = open_test_store("partial_compact");
+        let lsm = MetaLsmEngine::new(0);
+
+        // Create 2 disjoint L1 SSTables manually via flush + force compact:
+        // SST A covers "a/000".."a/099"
+        let mut a_entries = std::collections::BTreeMap::new();
+        for i in 0..100u32 {
+            a_entries.insert(format!("a/{:03}", i), LsmValue::Put(b"val-a".to_vec()));
+        }
+        lsm.flush_sorted_entries(&store, a_entries).unwrap();
+        lsm.maybe_compact(&store, true).unwrap();
+
+        // SST Z covers "z/000".."z/099" (completely disjoint from "a/"!)
+        let mut z_entries = std::collections::BTreeMap::new();
+        for i in 0..100u32 {
+            z_entries.insert(format!("z/{:03}", i), LsmValue::Put(b"val-z".to_vec()));
+        }
+        lsm.flush_sorted_entries(&store, z_entries).unwrap();
+        lsm.maybe_compact(&store, true).unwrap();
+
+        let (l1_a_id, l1_z_id) = {
+            let g = lsm.levels.read().unwrap();
+            assert_eq!(g.l1.len(), 2);
+            (g.l1[0].meta.sst_id, g.l1[1].meta.sst_id)
+        };
+
+        // Now flush 4 L0 updates that ONLY touch "a/" range — "z/" L1 SSTable MUST remain untouched!
+        for batch in 0..4u32 {
+            let mut upd = std::collections::BTreeMap::new();
+            upd.insert("a/050".to_string(), LsmValue::Put(format!("v{}", batch).into_bytes()));
+            lsm.flush_sorted_entries(&store, upd).unwrap();
+        }
+        assert!(lsm.maybe_compact(&store, false).unwrap());
+
+        {
+            let g = lsm.levels.read().unwrap();
+            assert_eq!(g.l0.len(), 0);
+            assert_eq!(g.l1.len(), 2);
+            // "a/" SSTable was compacted into a brand-new sst_id, while "z/" SSTable kept its EXACT sst_id!
+            assert_ne!(g.l1[0].meta.sst_id, l1_a_id);
+            assert_eq!(
+                g.l1[1].meta.sst_id, l1_z_id,
+                "non-overlapping L1 SSTable must NOT be rewritten during partial compaction!"
+            );
+        }
+        assert_eq!(
+            lsm.get(&store, "a/050").unwrap(),
+            Some(LsmValue::Put(b"v3".to_vec()))
+        );
+        assert_eq!(
+            lsm.get(&store, "z/050").unwrap(),
+            Some(LsmValue::Put(b"val-z".to_vec()))
+        );
 
         drop(store);
         let _ = std::fs::remove_file(&path);

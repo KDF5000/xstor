@@ -23,7 +23,7 @@
 ### 1. Control & Metadata Plane (`xstor-cluster`)
 - **Production Raft Consensus (`tikv/raft-rs`)**: 5-node embedded Root Raft + range-sharded 3-replica Meta-Shards with deterministic FNV-1a peer IDs and Root-driven homogeneous engine scheduling (`--meta-profile spdk-nvme|raw-uring|ext4-direct`).
 - **Disk Role Isolation + Custodian Background Drain**: Explicit `DiskRole::Meta | Data | Any` per physical disk (`--disk <profile>:<path>[:cap_mb][:meta|data|any]` or TOML `role = "meta"`). Root strictly prefers `Meta` disks for Meta-Shard scheduling & failover while excluding them from user data allocation; if extreme failover borrows a `Data` disk, Meta recovers in seconds and Custodian asynchronously rate-limit drains existing user chunks off it.
-- **Purpose-Built ChunkStore-Backed LSM-Tree (`meta_lsm.rs`)**: Zero-RocksDB lightweight LSM engine natively backed by `ChunkStore` — active 32-way sharded in-RAM MemTable preserves 2.2M read / 740k write hot paths, while background Checkpoints stream ONLY dirty deltas into 4 KiB-paged immutable SSTable Chunks (`O(1)` 4 KiB RAM, zero 2× memory spike), maintain per-SSTable Bloom Filters + Sparse Indices + 16-way Sharded BlockCache, run streaming K-way L0→L1 compaction, and persist tiny few-KB A/B LSM Manifests.
+- **Purpose-Built ChunkStore-Backed LSM-Tree (`meta/lsm.rs`)**: Zero-RocksDB lightweight LSM engine natively backed by `ChunkStore` — active 32-way sharded in-RAM MemTable preserves 2.2M read / 740k write hot paths, while decoupled Flush & Compaction background threads stream ONLY dirty deltas into 4 KiB-paged immutable SSTable Chunks (`O(1)` 4 KiB RAM, zero 2× memory spike), maintain per-SSTable Bloom Filters + Sparse Indices + 16-way Sharded BlockCache, run token-bucket throttled (`XSTOR_COMPACT_MAX_MB_S`) range-overlap L0→L1 K-way compaction (leaving disjoint L1 SSTables untouched), and persist tiny few-KB A/B LSM Manifests.
 - **AIMD Adaptive Latency-Target Group-Commit**: Dynamically tunes `max_batch` in `[32, 512]` via commit-latency EWMA (`XSTOR_GC_TARGET_US=800µs`), flushing immediately (`0µs` wait, ~0.19ms) under low concurrency while capping tail latency under 512+ concurrent writers.
 - **Strict Commit-Before-Apply + 32-Way Parallel FSM**: Per-key `KeyLatch` serialization, zero-deserialization Leader direct apply, Delta WAL + LSM Manifest persistence, and compact Placement Dictionary deduplication.
 - **Production Blob Semantics**: Client-scoped Write Leases, `ForceOpen` lease preemption, request idempotency `(client_id, seq)`, atomic same-shard zero-copy `RenameBlob`, and TTL-configurable **Trash Recycle Bin** (`Delete` / `Restore`).
@@ -97,7 +97,7 @@ xstor/
     ├── xstor-io/           # BlockDevice, Lock-Free Thread-Local IoUringBackend, SpdkBackend, DirectPosix
     ├── xstor-engine/       # Dual A/B Superblock, Circular WAL, 1× FUA Inline Log, Dual-Arena Allocator, MultiDiskStore
     ├── xstor-utcp/         # Userspace uTCP stack, Mellanox mlx5 Bifurcated Driver (mlx5_shim.c / mlx5.rs), RPC
-    ├── xstor-cluster/      # Root Raft, Sharded Meta-Shard Raft + Adaptive Group-Commit, Custodian GC/Repair, BlobClient SDK
+    ├── xstor-cluster/      # Root Raft, Modular Meta-Shard (`meta/{lsm,group_commit,state,server,client}`), Custodian GC/Repair/Drain, BlobClient SDK
     ├── xstor-server/       # Unified cluster daemon (`node`, `custodian`, `serve`, `bench`)
     └── xstor-ctl/          # Admin CLI, real RPC benchmarks (`bench-meta`, `bench-disk`, `soak*`), Web Ops Console (`web`)
 ```
