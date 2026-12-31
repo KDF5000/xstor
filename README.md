@@ -50,7 +50,7 @@ All benchmarks were executed across two physical 100GbE servers (`fdbd:dc05:2:d1
 | **Point Read (`GetBlob`)** | **2,206,997 QPS** | 0.377 ms | 1.310 ms |
 | **Range Scan (`ListPrefix(50)`)** | **87,397 QPS** | 1.752 ms | 101.66 ms |
 
-### 2. D-Server 4KiB Real Cross-Host RPC Peak (`xstor-ctl bench-disk`, Cold `O_DIRECT` + CRC32C)
+### 2. `xstor-server` 4KiB Real Cross-Host RPC Peak (`xstor-ctl bench-disk`, Cold `O_DIRECT` + CRC32C)
 
 | Target & Transport | Operation (4KiB) | Peak IOPS | Bandwidth | P50 Latency | P99 Latency |
 |---|---|---:|---:|---:|---:|
@@ -69,8 +69,8 @@ All benchmarks were executed across two physical 100GbE servers (`fdbd:dc05:2:d1
 |---|---|---|
 | **Meta-Shard Total QPS** | **864,437 QPS** (W `432.2k` + R `427.6k` + D `4.6k`) | Dual-shard balanced (`208.7k` / `223.5k`), Trash `107` |
 | **Raft Group-Commit Latency** | **0.76 – 0.77 ms** | AIMD adaptive target `800µs`, 3-replica + NVMe FUA |
-| **D-Server Total 4KiB IOPS** | **438,708 IOPS** (`39,882 IOPS/disk` avg) | `node5` up to `127,367 IOPS`, 1,288 MiB/s pure 4KiB |
-| **D-Server Server-Side IO Latency** | **Append `0.02–0.03ms` · Read `0.03–0.04ms` · Del `0.00ms`** | 1× NVMe FUA, zero `fdatasync` |
+| **`xstor-server` Total 4KiB IOPS** | **438,708 IOPS** (`39,882 IOPS/disk` avg) | `node5` up to `127,367 IOPS`, 1,288 MiB/s pure 4KiB |
+| **`xstor-server` Server-Side IO Latency** | **Append `0.02–0.03ms` · Read `0.03–0.04ms` · Del `0.00ms`** | 1× NVMe FUA, zero `fdatasync` |
 | **End-to-End `soak` (PUT/GET/MV/DEL/RESTORE/LIST)** | **12,852 QPS** (`avg 2.46ms`) | Byte-for-byte verified, **`errs=0, corrupt=0`** |
 | **Stability & Resource Footprint** | **0 errors across all 5 nodes & 3 streams** | Node RSS `62–416 MiB`, **18.13% CPU idle headroom** |
 
