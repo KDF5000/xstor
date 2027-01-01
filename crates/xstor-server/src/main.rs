@@ -19,15 +19,20 @@ fn parse_profile(s: &str) -> DeploymentProfile {
 
 fn print_usage() {
     println!(
-        "xstor-server — Colossus-style Single-Node Multi-Disk NVMe Storage Engine\n\
+        "xstor-server — Colossus-Style Distributed NVMe Storage Server (Single Binary, Multi-Role)\n\
          \n\
-         CONFIG FILE MODE (recommended for multi-disk / 16+ NVMe nodes):\n\
-           xstor-server serve --config config/xstor.toml\n\
-           xstor-server bench --config config/xstor.toml [--threads T]\n\
+         PRODUCTION ROLE-ISOLATED MODES (recommended for large clusters — fault & cgroup isolated):\n\
+           xstor-server root      --listen ADDR --peers P1,P2,P3,P4,P5 [--config TOML | --disk SPEC]\n\
+           xstor-server meta      --node-id ID --rack RACK --root ROOT_PEERS --listen HOST:0 [--config TOML | --disk SPEC...]\n\
+           xstor-server data      --node-id ID --rack RACK --root ROOT_PEERS [--listen ADDR] [--config TOML | --disk SPEC...]\n\
+           xstor-server custodian --root ROOT_PEERS [--interval-ms 500]\n\
          \n\
-         CLI MULTI-DISK / SINGLE-DISK MODE:\n\
-           xstor-server serve --listen ADDR --disk ext4:/data01/d0.img:3072 --disk iouring:/dev/nvme11n1p1 --disk spdk:/dev/nvme12n1p1\n\
-           xstor-server bench [--profile raw-uring|spdk-nvme|ext4-direct] [--device PATH] [--shards N] [--threads T] [--capacity-mb MB]"
+         HYPERCONVERGED ALL-IN-ONE MODE (edge / small clusters / onebox):\n\
+           xstor-server node      --node-id ID --rack RACK --config TOML --root ROOT_PEERS [--root-listen ADDR --root-peers ...]\n\
+         \n\
+         STANDALONE DATA ENGINE & BENCHMARK:\n\
+           xstor-server serve     --config config/xstor.toml\n\
+           xstor-server bench     --config config/xstor.toml [--threads T]"
     );
 }
 
@@ -106,7 +111,7 @@ fn main() {
                 root_listen = Some(args[i + 1].clone());
                 i += 2;
             }
-            "--root-peers" if i + 1 < args.len() => {
+            "--root-peers" | "--peers" if i + 1 < args.len() => {
                 root_peers_arg = Some(args[i + 1].clone());
                 i += 2;
             }
@@ -189,23 +194,101 @@ fn main() {
         return;
     }
 
-    if mode == "node" {
-        let (specs, cfg_listen) = if let Some(ref cfg_file) = config_path {
-            let nc = NodeConfig::from_file(cfg_file).expect("failed to load node config");
-            (nc.disks, nc.listen)
-        } else if !disk_args.is_empty() {
-            let ds = disk_args
-                .iter()
-                .enumerate()
-                .map(|(idx, raw)| {
-                    DiskSpec::parse_cli(idx as u32, raw, shards, capacity_mb, enable_polling, verify_checksums)
-                        .expect("bad --disk")
-                })
-                .collect();
-            (ds, listen.clone())
+    if mode == "root" {
+        let specs = load_optional_disk_specs(
+            config_path.as_deref(),
+            &disk_args,
+            shards,
+            capacity_mb,
+            enable_polling,
+            verify_checksums,
+        );
+        let r_listen = root_listen.unwrap_or_else(|| listen.clone());
+        let peers: Vec<String> = root_peers_arg
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        run_root_only(&r_listen, peers, specs, root_disk_arg.as_deref());
+        return;
+    }
+
+    if mode == "meta" {
+        let (mut specs, cfg_listen) = load_required_disk_specs(
+            "meta",
+            config_path.as_deref(),
+            &disk_args,
+            &listen,
+            shards,
+            capacity_mb,
+            enable_polling,
+            verify_checksums,
+        );
+        // Standalone Meta process disks are strictly `DiskRole::Meta` (never receive user data!).
+        for s in &mut specs {
+            s.role = xstor_core::DiskRole::Meta;
+        }
+        let advertise_addr = if listen != "127.0.0.1:9100" {
+            listen
         } else {
-            panic!("`xstor-server node` requires --config or --disk");
+            cfg_listen
         };
+        run_meta_only(
+            node_id,
+            rack,
+            specs,
+            &advertise_addr,
+            root_addr.unwrap_or_else(|| "127.0.0.1:19001".to_string()),
+            meta_profile_arg,
+        );
+        return;
+    }
+
+    if mode == "data" {
+        let (mut specs, cfg_listen) = load_required_disk_specs(
+            "data",
+            config_path.as_deref(),
+            &disk_args,
+            &listen,
+            shards,
+            capacity_mb,
+            enable_polling,
+            verify_checksums,
+        );
+        // Standalone Data process disks default to `DiskRole::Data` (never host Root/Meta!).
+        for s in &mut specs {
+            if s.role == xstor_core::DiskRole::Any {
+                s.role = xstor_core::DiskRole::Data;
+            }
+        }
+        let effective_listen = if listen != "127.0.0.1:9100" {
+            listen
+        } else {
+            cfg_listen
+        };
+        run_data_only(
+            node_id,
+            rack,
+            specs,
+            &effective_listen,
+            root_addr.unwrap_or_else(|| "127.0.0.1:19001".to_string()),
+        );
+        return;
+    }
+
+    if mode == "node" {
+        let (specs, cfg_listen) = load_required_disk_specs(
+            "node",
+            config_path.as_deref(),
+            &disk_args,
+            &listen,
+            shards,
+            capacity_mb,
+            enable_polling,
+            verify_checksums,
+        );
         let effective_listen = if listen != "127.0.0.1:9100" {
             listen
         } else {
@@ -372,7 +455,269 @@ fn select_disk_store(
         .map(|d| (d.disk_id, d.profile.name().to_string(), Arc::clone(&d.store)))
 }
 
-/// Unified All-in-`xstor-server` cluster node:
+fn load_required_disk_specs(
+    mode: &str,
+    config_path: Option<&str>,
+    disk_args: &[String],
+    default_listen: &str,
+    shards: usize,
+    capacity_mb: u64,
+    enable_polling: bool,
+    verify_checksums: bool,
+) -> (Vec<DiskSpec>, String) {
+    if let Some(cfg_file) = config_path {
+        let nc = NodeConfig::from_file(cfg_file).expect("failed to load node config");
+        (nc.disks, nc.listen)
+    } else if !disk_args.is_empty() {
+        let ds = disk_args
+            .iter()
+            .enumerate()
+            .map(|(idx, raw)| {
+                DiskSpec::parse_cli(
+                    idx as u32,
+                    raw,
+                    shards,
+                    capacity_mb,
+                    enable_polling,
+                    verify_checksums,
+                )
+                .expect("bad --disk")
+            })
+            .collect();
+        (ds, default_listen.to_string())
+    } else {
+        panic!("`xstor-server {}` requires --config or --disk", mode);
+    }
+}
+
+fn load_optional_disk_specs(
+    config_path: Option<&str>,
+    disk_args: &[String],
+    shards: usize,
+    capacity_mb: u64,
+    enable_polling: bool,
+    verify_checksums: bool,
+) -> Vec<DiskSpec> {
+    if let Some(cfg_file) = config_path {
+        NodeConfig::from_file(cfg_file)
+            .expect("failed to load root config")
+            .disks
+    } else {
+        disk_args
+            .iter()
+            .enumerate()
+            .map(|(idx, raw)| {
+                DiskSpec::parse_cli(
+                    idx as u32,
+                    raw,
+                    shards,
+                    capacity_mb,
+                    enable_polling,
+                    verify_checksums,
+                )
+                .expect("bad --disk")
+            })
+            .collect()
+    }
+}
+
+/// Standalone Production Root Raft Process (`xstor-server root`):
+/// Isolated OS process hosting ONLY the 5-node Root Raft consensus group, backed directly by
+/// `xstor-engine::ChunkStore` (1× NVMe FUA) with zero Data/Meta blast-radius coupling.
+fn run_root_only(
+    root_listen: &str,
+    root_peers: Vec<String>,
+    specs: Vec<DiskSpec>,
+    root_disk: Option<&str>,
+) {
+    let peers = if root_peers.is_empty() {
+        vec![root_listen.to_string()]
+    } else {
+        root_peers
+    };
+    let (rd_id, rd_prof, rd_store) = if !specs.is_empty() {
+        let store_set = MultiDiskStore::open(specs).expect("failed to open Root backing disk");
+        match select_disk_store(&store_set, root_disk) {
+            Some((id, prof, st)) => (id, prof, Some(st)),
+            None => (0, "memory".to_string(), None),
+        }
+    } else {
+        (0, "memory".to_string(), None)
+    };
+    let root_srv =
+        RootServer::new(root_listen.to_string(), peers.clone(), rd_store).expect("start RootServer");
+    println!(
+        "[xstor-root] Standalone Root Raft Peer listening on {} ({}-node group, disk{} [{}])",
+        root_listen,
+        peers.len(),
+        rd_id,
+        rd_prof
+    );
+    Arc::new(root_srv).serve().expect("RootServer error");
+}
+
+/// Standalone Production Meta-Shard Process (`xstor-server meta`):
+/// Isolated OS process managing dedicated `role=meta` NVMe disk(s) or NVMe Namespaces directly
+/// via `xstor-engine::MultiDiskStore` (1× FUA + MetaLsmEngine + mlx5 uTCP), with zero Data-plane
+/// CPU/memory/crash interference. Dynamically reconciles Root-scheduled Meta-Shards!
+fn run_meta_only(
+    node_id: u32,
+    rack: String,
+    specs: Vec<DiskSpec>,
+    advertise_addr: &str,
+    root_addr: String,
+    meta_profile: Option<String>,
+) {
+    let node = Arc::new(MultiDiskStore::open(specs).expect("failed to open Meta MultiDiskStore"));
+    let root_cli = RootClient::new(&root_addr);
+    let running_meta: Arc<
+        std::sync::Mutex<std::collections::HashMap<u32, (Arc<MetaShardServer>, Vec<String>)>>,
+    > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    println!(
+        "[xstor-meta-node{}] Standalone Meta Process started (rack={}, advertise={}, {} dedicated role=meta disk(s))",
+        node_id,
+        rack,
+        advertise_addr,
+        node.disks().len()
+    );
+
+    let mut profile_synced = false;
+    loop {
+        for (did, prof, _path, st) in node.stats_per_disk() {
+            let _ = root_cli.register_disk(&DiskInfo {
+                node_id,
+                rack: rack.clone(),
+                data_addr: advertise_addr.to_string(),
+                disk_id: did,
+                profile: prof.name().to_string(),
+                capacity_bytes: st.total_bytes,
+                free_bytes: st.free_bytes,
+                alive: true,
+                last_heartbeat_ms: 0,
+                role: xstor_core::DiskRole::Meta,
+            });
+        }
+
+        if let Ok(view) = root_cli.get_cluster_view() {
+            if !profile_synced {
+                if let Some(ref mp) = meta_profile {
+                    if view.meta_storage_profile.is_empty() {
+                        let _ = root_cli.set_meta_profile(mp);
+                    }
+                }
+                profile_synced = true;
+            }
+            for m in &view.meta_shards {
+                if let Some(pl) = m.placements.iter().find(|p| p.node_id == node_id) {
+                    let mut guard = running_meta.lock().unwrap();
+                    if let Some((srv, cur_peers)) = guard.get_mut(&m.shard_id) {
+                        if *cur_peers != m.peer_addrs {
+                            srv.update_peers(m.peer_addrs.clone());
+                            *cur_peers = m.peer_addrs.clone();
+                            println!(
+                                "[xstor-meta-node{}] Updated Meta-Shard {} peers -> {:?}",
+                                node_id, m.shard_id, m.peer_addrs
+                            );
+                        }
+                    } else if let Some(disk_entry) =
+                        node.disks().iter().find(|d| d.disk_id == pl.disk_id)
+                    {
+                        if let Ok(meta_srv) = MetaShardServer::new(
+                            m.shard_id,
+                            pl.raft_addr.clone(),
+                            m.start_key.clone(),
+                            m.end_key.clone(),
+                            m.peer_addrs.clone(),
+                            root_addr.clone(),
+                            Some(Arc::clone(&disk_entry.store)),
+                        ) {
+                            let meta_srv = Arc::new(meta_srv);
+                            let mc = Arc::clone(&meta_srv);
+                            thread::spawn(move || {
+                                let _ = mc.serve();
+                            });
+                            guard.insert(m.shard_id, (meta_srv, m.peer_addrs.clone()));
+                            println!(
+                                "[xstor-meta-node{}] Started Root-scheduled Meta-Shard {} on {} (disk{} [{}], range=[{:?}..{:?}))",
+                                node_id,
+                                m.shard_id,
+                                pl.raft_addr,
+                                pl.disk_id,
+                                disk_entry.profile.name(),
+                                m.start_key,
+                                m.end_key
+                            );
+                        }
+                    }
+                } else {
+                    let mut guard = running_meta.lock().unwrap();
+                    if let Some((srv, _)) = guard.remove(&m.shard_id) {
+                        srv.stop_handle().store(true, Ordering::Release);
+                        println!(
+                            "[xstor-meta-node{}] Stopped evicted Meta-Shard {}",
+                            node_id, m.shard_id
+                        );
+                    }
+                }
+            }
+        }
+        thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+/// Standalone Production Data-Plane Process (`xstor-server data`):
+/// Isolated OS process serving ONLY user chunk I/O (`MultiDiskStore` + `xstor-utcp` `mlx5`)
+/// with zero Root/Meta Raft replicas — restarts, rolling upgrades, or bad-disk panics never
+/// impact cluster consensus!
+fn run_data_only(
+    node_id: u32,
+    rack: String,
+    specs: Vec<DiskSpec>,
+    data_listen: &str,
+    root_addr: String,
+) {
+    let node = Arc::new(MultiDiskStore::open(specs).expect("failed to open Data MultiDiskStore"));
+    let utcp_srv = UtcpStorageServer::bind_multi(data_listen, Arc::clone(&node), UtcpConfig::default())
+        .expect("failed to bind uTCP data server");
+    let actual_data_addr = utcp_srv.local_addr().unwrap().to_string();
+    println!(
+        "[xstor-data-node{}] Standalone Data Server listening on uTCP {} ({} role=data disk(s))",
+        node_id,
+        actual_data_addr,
+        node.disks().len()
+    );
+
+    let root_cli = RootClient::new(&root_addr);
+    let hb_node = Arc::clone(&node);
+    let hb_rack = rack;
+    let hb_addr = actual_data_addr;
+    thread::spawn(move || loop {
+        for (did, prof, _path, st) in hb_node.stats_per_disk() {
+            let role = hb_node
+                .disk(did)
+                .map(|e| e.role)
+                .unwrap_or(xstor_core::DiskRole::Data);
+            let _ = root_cli.register_disk(&DiskInfo {
+                node_id,
+                rack: hb_rack.clone(),
+                data_addr: hb_addr.clone(),
+                disk_id: did,
+                profile: prof.name().to_string(),
+                capacity_bytes: st.total_bytes,
+                free_bytes: st.free_bytes,
+                alive: true,
+                last_heartbeat_ms: 0,
+                role,
+            });
+        }
+        thread::sleep(std::time::Duration::from_secs(1));
+    });
+
+    utcp_srv.serve().expect("uTCP data server error");
+}
+
+/// Unified All-in-`xstor-server` cluster node (hyperconverged mode):
 /// - Always runs `MultiDiskStore` + uTCP Data Server on `data_listen`.
 /// - Optionally embeds `RootServer` (persisted on `--root-disk` or best NVMe engine).
 /// - Runs a **Root-Driven Meta-Shard Reconciler** that dynamically launches Meta-Shard replicas

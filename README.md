@@ -98,7 +98,7 @@ xstor/
     ├── xstor-engine/       # Dual A/B Superblock, Circular WAL, 1× FUA Inline Log, Dual-Arena Allocator, MultiDiskStore
     ├── xstor-utcp/         # Userspace uTCP stack, Mellanox mlx5 Bifurcated Driver (mlx5_shim.c / mlx5.rs), RPC
     ├── xstor-cluster/      # Root Raft, Modular Meta-Shard (`meta/{lsm,group_commit,state,server,client}`), Custodian GC/Repair/Drain, BlobClient SDK
-    ├── xstor-server/       # Unified cluster daemon (`node`, `custodian`, `serve`, `bench`)
+    ├── xstor-server/       # Single-binary multi-role daemon (isolated `root`/`meta`/`data`/`custodian` or hyperconverged `node`)
     └── xstor-ctl/          # Admin CLI, real RPC benchmarks (`bench-meta`, `bench-disk`, `soak*`), Web Ops Console (`web`)
 ```
 
@@ -112,6 +112,13 @@ cargo test --workspace
 
 # 2. Build optimized release binaries (auto-links libibverbs if /usr/include/infiniband/verbs.h is present)
 cargo build --release --bin xstor-server --bin xstor-ctl
+
+# 2b. Production Role-Isolated Deployment (fault-domain & cgroup isolated, 100% reuses ChunkStore + mlx5)
+./target/release/xstor-server root --listen <HOST>:19001 --peers <ROOT_PEERS> --disk spdk:/dev/nvme0n2
+./target/release/xstor-server meta --node-id 101 --rack rack-1 --root <ROOT_PEERS> --listen <HOST>:0 --disk spdk:/dev/nvme1n1:meta
+./target/release/xstor-server data --node-id 1 --rack rack-1 --root <ROOT_PEERS> --listen <HOST>:19101 --disk iouring:/dev/nvme2n1:data
+./target/release/xstor-server custodian --root <ROOT_PEERS> --interval-ms 300
+# (Or hyperconverged all-in-one mode for small/edge clusters: `xstor-server node ...`)
 
 # 3. Run real cross-host RPC benchmarks (enable mlx5 bifurcated driver with ulimit -l unlimited)
 ulimit -l unlimited
