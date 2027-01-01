@@ -104,6 +104,9 @@ enum RpcOp {
     GetStats = 10,
     WriteChunk = 11,
     BatchDeleteChunks = 12,
+    /// P2P Direct-Pull Chunk Repair: target `xstor-server` pulls chunk directly from source
+    /// `xstor-server` over uTCP (zero data-plane bytes cross Custodian!).
+    PullChunk = 13,
 }
 
 impl RpcOp {
@@ -121,6 +124,7 @@ impl RpcOp {
             10 => Some(Self::GetStats),
             11 => Some(Self::WriteChunk),
             12 => Some(Self::BatchDeleteChunks),
+            13 => Some(Self::PullChunk),
             _ => None,
         }
     }
@@ -533,6 +537,66 @@ impl UtcpStorageServer {
                 }
                 out
             }
+            RpcOp::PullChunk => {
+                // P2P Direct-Pull: [op=13(1B), dst_disk(4B), chunk_id(8B), ver(8B), src_disk(4B), step(4B), addr_len(2B), src_addr...]
+                if req.len() < 31 {
+                    return Self::err_resp("bad PullChunk args");
+                }
+                let dst_disk = u32::from_le_bytes(req[1..5].try_into().unwrap());
+                let chunk_id = u64::from_le_bytes(req[5..13].try_into().unwrap());
+                let version = u64::from_le_bytes(req[13..21].try_into().unwrap());
+                let src_disk = u32::from_le_bytes(req[21..25].try_into().unwrap());
+                let step = u32::from_le_bytes(req[25..29].try_into().unwrap()).max(4096) as u64;
+                let addr_len = u16::from_le_bytes(req[29..31].try_into().unwrap()) as usize;
+                if req.len() < 31 + addr_len {
+                    return Self::err_resp("truncated PullChunk src_addr");
+                }
+                let Ok(src_addr) = std::str::from_utf8(&req[31..31 + addr_len]) else {
+                    return Self::err_resp("invalid utf8 PullChunk src_addr");
+                };
+                let pull_res: Result<u64> = (|| {
+                    let mut src_cli = UtcpStorageClient::connect(src_addr, UtcpConfig::default())?;
+                    let (_, _, total_size) = src_cli.stat_chunk(src_disk, chunk_id)?;
+                    let _ = node.delete_chunk(dst_disk, chunk_id);
+                    node.create_chunk(dst_disk, chunk_id, version)?;
+                    let mut offset = 0u64;
+                    while offset < total_size {
+                        let len = (total_size - offset).min(step) as usize;
+                        let buf = src_cli.read_chunk(src_disk, chunk_id, offset, len)?;
+                        if buf.is_empty() {
+                            return Err(XstorError::Protocol("unexpected EOF in P2P PullChunk".into()));
+                        }
+                        if offset + buf.len() as u64 >= total_size {
+                            node.append_chunk_sync(dst_disk, chunk_id, &buf)?;
+                        } else {
+                            node.append_chunk(dst_disk, chunk_id, &buf)?;
+                        }
+                        offset += buf.len() as u64;
+                    }
+                    node.seal_chunk(dst_disk, chunk_id)?;
+                    if total_size == 0 {
+                        let _ = node.sync_all();
+                    }
+                    let (_, _, dst_size) = node.stat_chunk_summary(dst_disk, chunk_id)?;
+                    if dst_size != total_size {
+                        let _ = node.delete_chunk(dst_disk, chunk_id);
+                        return Err(XstorError::Protocol(format!(
+                            "P2P PullChunk size mismatch: src={} dst={}",
+                            total_size, dst_size
+                        )));
+                    }
+                    Ok(total_size)
+                })();
+                match pull_res {
+                    Ok(bytes) => {
+                        let mut out = Vec::with_capacity(9);
+                        out.push(STATUS_OK);
+                        out.extend_from_slice(&bytes.to_le_bytes());
+                        out
+                    }
+                    Err(e) => Self::err_resp(&e.to_string()),
+                }
+            }
             RpcOp::GetStats => {
                 let s = counters.snapshot();
                 let mut out = Vec::with_capacity(1 + 16 * 8);
@@ -762,6 +826,34 @@ impl UtcpStorageClient {
             }
         }
         Ok(out)
+    }
+
+    /// P2P Direct-Pull Chunk Repair: instructs this target `xstor-server` to pull `chunk_id`
+    /// directly from `src_addr` (`src_disk_id`), seal & FUA-sync locally, returning pulled bytes.
+    pub fn pull_chunk(
+        &mut self,
+        dst_disk_id: DiskId,
+        chunk_id: ChunkId,
+        version: ChunkVersion,
+        src_addr: &str,
+        src_disk_id: DiskId,
+        step_bytes: u32,
+    ) -> Result<u64> {
+        let ab = src_addr.as_bytes();
+        let mut req = Vec::with_capacity(31 + ab.len());
+        req.push(RpcOp::PullChunk as u8);
+        req.extend_from_slice(&dst_disk_id.to_le_bytes());
+        req.extend_from_slice(&chunk_id.to_le_bytes());
+        req.extend_from_slice(&version.to_le_bytes());
+        req.extend_from_slice(&src_disk_id.to_le_bytes());
+        req.extend_from_slice(&step_bytes.to_le_bytes());
+        req.extend_from_slice(&(ab.len() as u16).to_le_bytes());
+        req.extend_from_slice(ab);
+        let resp = self.call(&req)?;
+        if resp.len() < 8 {
+            return Err(XstorError::Protocol("short PullChunk response".into()));
+        }
+        Ok(u64::from_le_bytes(resp[0..8].try_into().unwrap()))
     }
 
     /// Query real-time per-operation throughput, IOPS, and latency counters from this D-Server.

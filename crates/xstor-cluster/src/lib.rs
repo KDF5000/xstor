@@ -10,5 +10,5 @@ pub use blob_client::{BlobAppendWriter, BlobClient};
 pub use custodian::{CustodianConfig, CustodianService};
 pub use meta::{AsyncMetaClient, MetaShardClient, MetaShardServer};
 pub use raft::{RaftGroup, RaftRole, RaftStateMachine};
-pub use root::{RootClient, RootServer};
+pub use root::{CompactDiskHeartbeat, RootClient, RootServer};
 pub use types::*;

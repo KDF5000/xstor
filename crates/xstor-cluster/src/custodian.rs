@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use xstor_core::{crc32c, Result, XstorError};
+use xstor_core::{Result, XstorError};
 use xstor_utcp::{UtcpConfig, UtcpStorageClient};
 
 use crate::meta::MetaShardClient;
@@ -755,38 +755,21 @@ impl CustodianService {
         Err(last_err)
     }
 
+    /// Hyperscale P2P Direct-Pull Repair:
+    /// Custodian sends a ~60-byte `PullChunk` control RPC to `target` `xstor-server`, which
+    /// streams the chunk directly from `src` `xstor-server` over `xstor-utcp` (`mlx5`), verifies
+    /// exact size + CRC32C, and seals/FUA-syncs locally — ZERO data bytes cross Custodian's NIC!
     fn copy_chunk_between(&self, src: &ReplicaLoc, target: &ReplicaLoc) -> Result<()> {
-        let mut src_cli = UtcpStorageClient::connect(&src.data_addr, UtcpConfig::default())?;
-        let (_, _, total_size) = src_cli.stat_chunk(src.disk_id, src.chunk_id)?;
-
         let mut dst_cli = UtcpStorageClient::connect(&target.data_addr, UtcpConfig::default())?;
-        dst_cli.create_chunk(target.disk_id, target.chunk_id, target.version)?;
-
-        let mut offset = 0u64;
-        let mut copied_crc = 0u32;
-        let step = self.cfg.transfer_block_bytes as u64;
-        while offset < total_size {
-            let len = (total_size - offset).min(step) as usize;
-            self.repair_bw_limiter.consume(len as f64);
-            let buf = src_cli.read_chunk(src.disk_id, src.chunk_id, offset, len)?;
-            if buf.is_empty() {
-                return Err(XstorError::Protocol("unexpected EOF reading source chunk".into()));
-            }
-            copied_crc ^= crc32c(&buf);
-            dst_cli.append_chunk(target.disk_id, target.chunk_id, &buf)?;
-            offset += buf.len() as u64;
-        }
-        dst_cli.seal_chunk(target.disk_id, target.chunk_id)?;
-        dst_cli.sync()?;
-
-        // Verify target chunk size matches source exactly before committing metadata swap.
-        let (_, _, dst_size) = dst_cli.stat_chunk(target.disk_id, target.chunk_id)?;
-        if dst_size != total_size {
-            return Err(XstorError::Protocol(format!(
-                "repair size mismatch: src={} dst={} (crc_xor={:#x})",
-                total_size, dst_size, copied_crc
-            )));
-        }
+        let pulled_bytes = dst_cli.pull_chunk(
+            target.disk_id,
+            target.chunk_id,
+            target.version,
+            &src.data_addr,
+            src.disk_id,
+            self.cfg.transfer_block_bytes as u32,
+        )?;
+        self.repair_bw_limiter.consume(pulled_bytes as f64);
         Ok(())
     }
 }

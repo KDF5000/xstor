@@ -6,13 +6,15 @@
 //! - `RootClient` supports comma-separated seed/DNS endpoints and automatic Leader redirect/failover.
 
 use std::collections::{HashMap, HashSet};
-use std::net::TcpListener;
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
-use xstor_core::{ChunkId, DiskId, Result, XstorError};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use xstor_core::{ChunkId, DiskId, DiskRole, Result, XstorError};
 use xstor_engine::ChunkStore;
 
 use crate::raft::{RaftGroup, RaftStateMachine};
@@ -20,9 +22,41 @@ use crate::types::{
     ClusterView, DiskInfo, MetaReplicaPlacement, MetaShardRoute, NodeId, ReplicaLoc,
 };
 use crate::wire::{
-    load_ab_snapshot, now_ms, persist_ab_snapshot, read_frame, tcp_rpc_call, write_frame, Decoder,
-    Encoder,
+    load_ab_snapshot, now_ms, persist_ab_snapshot, read_frame, write_frame, Decoder, Encoder,
 };
+
+/// Compact per-disk status entry inside a single process-level `NodeHeartbeat` RPC (~23B/disk).
+/// Designed for high-density 36–60 disk JBOD/JBOF servers: 60 disks fit inside a single 1500B MTU!
+#[derive(Debug, Clone)]
+pub struct CompactDiskHeartbeat {
+    pub disk_id: DiskId,
+    pub profile: String,
+    pub role: DiskRole,
+    pub capacity_bytes: u64,
+    pub free_bytes: u64,
+}
+
+fn encode_profile_code(profile: &str) -> u8 {
+    let p = profile.trim().to_ascii_lowercase();
+    if p.contains("raw-uring") || p.contains("iouring") {
+        0
+    } else if p.contains("spdk") {
+        1
+    } else if p.contains("ext4") {
+        2
+    } else {
+        255
+    }
+}
+
+fn decode_profile_code(code: u8) -> Option<&'static str> {
+    match code {
+        0 => Some("raw-uring (Path A)"),
+        1 => Some("spdk-nvme (Path B)"),
+        2 => Some("ext4-direct (Baseline)"),
+        _ => None,
+    }
+}
 
 /// Reserved ChunkIds on Root node's local disk for crash-safe A/B self-bootstrapping Root state.
 pub const ROOT_CHUNK_A: ChunkId = 0;
@@ -42,6 +76,10 @@ enum RootOp {
     SetTrashTtl = 10,
     AcquireCustodianLease = 11,
     SplitMetaShard = 12,
+    /// Process-level compact batched heartbeat reporting all local disks in 1 tiny RPC (~23B/disk).
+    NodeHeartbeat = 14,
+    /// Epoch-conditional ClusterView fetch: returns 9 bytes (`not_modified`) if `since_epoch == epoch`!
+    GetClusterViewIfChanged = 15,
 }
 
 const OK: u8 = 0;
@@ -287,6 +325,9 @@ pub struct RootServer {
     sm: Arc<RootStateMachine>,
     raft: Arc<RaftGroup>,
     stop: Arc<AtomicBool>,
+    /// Pre-serialized `ClusterView` payload cached per `(epoch, leader)` so 5,000+ nodes polling
+    /// on topology change share one serialized byte buffer with zero redundant disk scans!
+    view_cache: RwLock<(u64, String, Arc<Vec<u8>>)>,
 }
 
 impl RootServer {
@@ -465,6 +506,7 @@ impl RootServer {
             sm,
             raft,
             stop,
+            view_cache: RwLock::new((0, String::new(), Arc::new(Vec::new()))),
         })
     }
 
@@ -481,41 +523,104 @@ impl RootServer {
         }
     }
 
+    /// Async `tokio` Root RPC server supporting 10,000+ persistent keep-alive connections from
+    /// hyperscale `xstor-server` fleets with zero OS thread-per-connection explosion.
     pub fn serve(self: &Arc<Self>) -> Result<()> {
-        let listener = TcpListener::bind(&self.listen_addr)?;
-        listener.set_nonblocking(true)?;
-        while !self.stop.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let srv = Arc::clone(self);
-                    thread::spawn(move || {
-                        let _ = stream.set_nonblocking(false);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .thread_name("xstor-root-net")
+            .enable_all()
+            .build()
+            .map_err(|e| XstorError::Protocol(format!("root tokio runtime: {}", e)))?;
+        let srv = Arc::clone(self);
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind(&srv.listen_addr).await?;
+            loop {
+                if srv.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                match tokio::time::timeout(Duration::from_millis(200), listener.accept()).await {
+                    Ok(Ok((mut stream, _))) => {
                         let _ = stream.set_nodelay(true);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                        while !srv.stop.load(Ordering::Relaxed) {
-                            let req = match read_frame(&mut stream) {
-                                Ok(r) => r,
-                                Err(_) => break,
-                            };
-                            let resp = if let Some(raft_resp) = srv.raft.try_handle_rpc(&req) {
-                                raft_resp
-                            } else {
-                                srv.dispatch(&req)
-                            };
-                            if write_frame(&mut stream, &resp).is_err() {
-                                break;
+                        let srv_c = Arc::clone(&srv);
+                        tokio::spawn(async move {
+                            let mut len_buf = [0u8; 4];
+                            let mut req_buf = Vec::with_capacity(2048);
+                            while !srv_c.stop.load(Ordering::Relaxed) {
+                                // Generous 60s idle read timeout so persistent keep-alive connections
+                                // from 2s-5s heartbeat nodes stay open indefinitely without churn.
+                                match tokio::time::timeout(
+                                    Duration::from_secs(60),
+                                    stream.read_exact(&mut len_buf),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(_)) => {}
+                                    _ => break,
+                                }
+                                let len = u32::from_le_bytes(len_buf) as usize;
+                                if len == 0 || len > 32 * 1024 * 1024 {
+                                    break;
+                                }
+                                req_buf.resize(len, 0);
+                                if tokio::time::timeout(
+                                    Duration::from_secs(10),
+                                    stream.read_exact(&mut req_buf),
+                                )
+                                .await
+                                .map(|r| r.is_ok())
+                                .unwrap_or(false)
+                                {
+                                    let resp = if let Some(raft_resp) =
+                                        srv_c.raft.try_handle_rpc(&req_buf)
+                                    {
+                                        raft_resp
+                                    } else {
+                                        srv_c.dispatch(&req_buf)
+                                    };
+                                    let rlen = (resp.len() as u32).to_le_bytes();
+                                    if stream.write_all(&rlen).await.is_err()
+                                        || stream.write_all(&resp).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                } else {
+                                    break;
+                                }
                             }
-                        }
-                    });
+                        });
+                    }
+                    Ok(Err(_)) => break,
+                    Err(_) => continue,
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(2));
-                }
-                Err(_) => break,
+            }
+            Ok(())
+        })
+    }
+
+    fn encoded_cluster_view(&self) -> (u64, Arc<Vec<u8>>) {
+        let cur_epoch = self.sm.state.read().unwrap().epoch;
+        let cur_leader = self.raft.leader_addr().unwrap_or_default();
+        {
+            let cache = self.view_cache.read().unwrap();
+            if cache.0 == cur_epoch && cache.1 == cur_leader && !cache.2.is_empty() {
+                return (cur_epoch, Arc::clone(&cache.2));
             }
         }
-        Ok(())
+        let mut view = self.sm.state.read().unwrap().to_view();
+        let epoch = view.epoch;
+        if !cur_leader.is_empty() {
+            view.root_leader = cur_leader.clone();
+        }
+        view.root_peers = self.raft.peers();
+        let mut enc = Encoder::new();
+        enc.cluster_view(&view);
+        let bytes = Arc::new(enc.into_bytes());
+        {
+            let mut cache = self.view_cache.write().unwrap();
+            *cache = (epoch, cur_leader, Arc::clone(&bytes));
+        }
+        (epoch, bytes)
     }
 
     fn persist_and_replicate(&self) -> std::result::Result<(), Vec<u8>> {
@@ -544,15 +649,115 @@ impl RootServer {
                 if let Err(e) = self.require_leader() {
                     return e;
                 }
-                let mut view = self.sm.state.read().unwrap().to_view();
-                if let Some(l) = self.raft.leader_addr() {
-                    view.root_leader = l;
+                let (_, view_bytes) = self.encoded_cluster_view();
+                let mut out = Vec::with_capacity(1 + view_bytes.len());
+                out.push(OK);
+                out.extend_from_slice(&view_bytes);
+                out
+            }
+            x if x == RootOp::GetClusterViewIfChanged as u8 => {
+                if let Err(e) = self.require_leader() {
+                    return e;
                 }
-                view.root_peers = self.raft.peers();
-                let mut enc = Encoder::new();
-                enc.u8(OK);
-                enc.cluster_view(&view);
-                enc.into_bytes()
+                let since_epoch = dec.u64().unwrap_or(0);
+                let cur_epoch = self.sm.state.read().unwrap().epoch;
+                if since_epoch == cur_epoch && since_epoch > 0 {
+                    let mut enc = Encoder::new();
+                    enc.u8(OK);
+                    enc.u8(0); // 0 = Not Modified (9-byte response!)
+                    enc.u64(cur_epoch);
+                    return enc.into_bytes();
+                }
+                let (ep, view_bytes) = self.encoded_cluster_view();
+                let mut out = Vec::with_capacity(10 + view_bytes.len());
+                out.push(OK);
+                out.push(1); // 1 = Full View follows
+                out.extend_from_slice(&ep.to_le_bytes());
+                out.extend_from_slice(&view_bytes);
+                out
+            }
+            x if x == RootOp::NodeHeartbeat as u8 => {
+                if let Err(e) = self.require_leader() {
+                    return e;
+                }
+                let (Ok(node_id), Ok(rack), Ok(data_addr), Ok(disk_count)) =
+                    (dec.u32(), dec.str(), dec.str(), dec.u32())
+                else {
+                    return Self::err("bad NodeHeartbeat header");
+                };
+                let now = now_ms();
+                let mut parsed = Vec::with_capacity(disk_count as usize);
+                for _ in 0..(disk_count as usize) {
+                    let (Ok(disk_id), Ok(pcode), Ok(role_u8), Ok(cap), Ok(free)) =
+                        (dec.u32(), dec.u8(), dec.u8(), dec.u64(), dec.u64())
+                    else {
+                        return Self::err("bad NodeHeartbeat disk entry");
+                    };
+                    let profile = match decode_profile_code(pcode) {
+                        Some(s) => s.to_string(),
+                        None => match dec.str() {
+                            Ok(s) => s,
+                            Err(_) => return Self::err("bad NodeHeartbeat custom profile"),
+                        },
+                    };
+                    parsed.push((disk_id, profile, DiskRole::from_u8(role_u8), cap, free));
+                }
+                // Single lock acquisition for ALL disks in this process (even 60+ high-density disks!).
+                let should_rep = {
+                    let mut st = self.sm.state.write().unwrap();
+                    let mut topology_changed = false;
+                    for (disk_id, profile, role, capacity_bytes, free_bytes) in parsed {
+                        let key = (node_id, disk_id);
+                        let is_manual_dead = st.manual_dead.contains(&key);
+                        let alive = !is_manual_dead;
+                        if let Some(existing) = st.disks.get_mut(&key) {
+                            let revived = !existing.alive && alive;
+                            let meta_changed = existing.role != role
+                                || existing.data_addr != data_addr
+                                || existing.rack != rack;
+                            existing.alive = alive;
+                            existing.capacity_bytes = capacity_bytes;
+                            existing.free_bytes = free_bytes;
+                            existing.last_heartbeat_ms = now;
+                            if meta_changed {
+                                existing.role = role;
+                                existing.data_addr = data_addr.clone();
+                                existing.rack = rack.clone();
+                                existing.profile = profile;
+                            }
+                            if revived || meta_changed {
+                                topology_changed = true;
+                            }
+                        } else {
+                            st.disks.insert(
+                                key,
+                                DiskInfo {
+                                    node_id,
+                                    rack: rack.clone(),
+                                    data_addr: data_addr.clone(),
+                                    disk_id,
+                                    profile,
+                                    capacity_bytes,
+                                    free_bytes,
+                                    alive,
+                                    last_heartbeat_ms: now,
+                                    role,
+                                },
+                            );
+                            topology_changed = true;
+                        }
+                    }
+                    if topology_changed {
+                        st.epoch += 1;
+                    }
+                    topology_changed
+                };
+                if should_rep {
+                    if let Err(e) = self.persist_and_replicate() {
+                        return e;
+                    }
+                }
+                vec![OK]
             }
             x if x == RootOp::RegisterDisk as u8 => {
                 if let Err(e) = self.require_leader() {
@@ -573,12 +778,17 @@ impl RootServer {
                         info.alive = true;
                     }
                     let is_new = !st.disks.contains_key(&key);
+                    let role_changed = st
+                        .disks
+                        .get(&key)
+                        .map(|p| p.role != info.role)
+                        .unwrap_or(false);
                     let revived = was_dead && info.alive;
                     st.disks.insert(key, info);
-                    if is_new || revived {
+                    if is_new || revived || role_changed {
                         st.epoch += 1;
                     }
-                    is_new || revived
+                    is_new || revived || role_changed
                 };
                 if should_rep {
                     if let Err(e) = self.persist_and_replicate() {
@@ -990,10 +1200,13 @@ impl RootServer {
 }
 
 /// Resilient Root Client supporting DNS/comma-separated seeds + active Leader caching +
-/// automatic Leader redirect & exponential-backoff failover!
+/// persistent keep-alive TCP connection reuse + automatic Leader redirect & failover!
 #[derive(Clone)]
 pub struct RootClient {
     seeds: Arc<RwLock<Vec<String>>>,
+    /// Persistent keep-alive TCP connection reused across heartbeats & topology polls
+    /// (zero per-heartbeat TCP handshake / zero TIME_WAIT churn at 5,000+ node scale!).
+    conn: Arc<Mutex<Option<(String, TcpStream)>>>,
 }
 
 impl RootClient {
@@ -1007,7 +1220,32 @@ impl RootClient {
             .collect();
         Self {
             seeds: Arc::new(RwLock::new(seeds)),
+            conn: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn send_on_persistent(&self, target: &str, req: &[u8]) -> Result<Vec<u8>> {
+        let mut guard = self.conn.lock().unwrap();
+        // Fast path: reuse existing persistent TCP connection to `target`.
+        if let Some((ref cur_target, ref mut stream)) = *guard {
+            if cur_target == target {
+                if write_frame(stream, req).is_ok() {
+                    if let Ok(resp) = read_frame(stream) {
+                        return Ok(resp);
+                    }
+                }
+            }
+            *guard = None;
+        }
+        // Connect fresh keep-alive socket and cache it for subsequent RPCs.
+        let mut stream = TcpStream::connect(target)?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        write_frame(&mut stream, req)?;
+        let resp = read_frame(&mut stream)?;
+        *guard = Some((target.to_string(), stream));
+        Ok(resp)
     }
 
     fn promote_leader(&self, leader: &str) {
@@ -1038,7 +1276,7 @@ impl RootClient {
             let mut idx = 0;
             while idx < candidates.len() {
                 let target = candidates[idx].clone();
-                match tcp_rpc_call(&target, req) {
+                match self.send_on_persistent(&target, req) {
                     Ok(resp) if !resp.is_empty() => {
                         if resp[0] == OK {
                             self.promote_leader(&target);
@@ -1052,7 +1290,7 @@ impl RootClient {
                                 if !candidates.contains(&leader.to_string()) {
                                     candidates.insert(idx + 1, leader.to_string());
                                 } else if leader != target {
-                                    if let Ok(r2) = tcp_rpc_call(leader, req) {
+                                    if let Ok(r2) = self.send_on_persistent(leader, req) {
                                         if !r2.is_empty() && r2[0] == OK {
                                             return Ok(r2[1..].to_vec());
                                         }
@@ -1077,6 +1315,52 @@ impl RootClient {
     pub fn get_cluster_view(&self) -> Result<ClusterView> {
         let resp = self.call(&[RootOp::GetClusterView as u8])?;
         Decoder::new(&resp).cluster_view()
+    }
+
+    /// Epoch-conditional ClusterView fetch: returns `Ok(None)` in 9 bytes when topology `epoch`
+    /// has not changed since `since_epoch`, avoiding redundant full-cluster serialization!
+    pub fn get_cluster_view_if_changed(&self, since_epoch: u64) -> Result<Option<ClusterView>> {
+        let mut enc = Encoder::new();
+        enc.u8(RootOp::GetClusterViewIfChanged as u8);
+        enc.u64(since_epoch);
+        let resp = self.call(&enc.into_bytes())?;
+        let mut dec = Decoder::new(&resp);
+        let modified = dec.u8()?;
+        let _epoch = dec.u64()?;
+        if modified == 0 {
+            return Ok(None);
+        }
+        Ok(Some(dec.cluster_view()?))
+    }
+
+    /// Process-level compact batched heartbeat reporting ALL local disks in ONE tiny RPC (~23B/disk)
+    /// over a persistent reused TCP connection!
+    pub fn node_heartbeat(
+        &self,
+        node_id: NodeId,
+        rack: &str,
+        data_addr: &str,
+        disks: &[CompactDiskHeartbeat],
+    ) -> Result<()> {
+        let mut enc = Encoder::new();
+        enc.u8(RootOp::NodeHeartbeat as u8);
+        enc.u32(node_id);
+        enc.str(rack);
+        enc.str(data_addr);
+        enc.u32(disks.len() as u32);
+        for d in disks {
+            let pcode = encode_profile_code(&d.profile);
+            enc.u32(d.disk_id);
+            enc.u8(pcode);
+            enc.u8(d.role as u8);
+            enc.u64(d.capacity_bytes);
+            enc.u64(d.free_bytes);
+            if pcode == 255 {
+                enc.str(&d.profile);
+            }
+        }
+        self.call(&enc.into_bytes())?;
+        Ok(())
     }
 
     pub fn register_disk(&self, info: &DiskInfo) -> Result<()> {
@@ -1209,5 +1493,63 @@ impl RootClient {
         let resp = self.call(&enc.into_bytes())?;
         let mut dec = Decoder::new(&resp);
         Ok((dec.meta_route()?, dec.meta_route()?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hyperscale_node_heartbeat_60_disks_and_epoch_view_cache() {
+        let port = 29400 + (std::process::id() % 1000) as u16;
+        let addr = format!("127.0.0.1:{}", port);
+        let srv = Arc::new(RootServer::new(addr.clone(), vec![addr.clone()], None).unwrap());
+        let stop = srv.stop_handle();
+        let sc = Arc::clone(&srv);
+        let h = thread::spawn(move || {
+            let _ = sc.serve();
+        });
+        thread::sleep(Duration::from_millis(80));
+
+        let cli = RootClient::new(&addr);
+        // Simulate a 60-disk high-density JBOD/JBOF node sending ONE batched heartbeat RPC!
+        let mut disks = Vec::with_capacity(60);
+        for d in 0..60u32 {
+            disks.push(CompactDiskHeartbeat {
+                disk_id: d,
+                profile: if d == 0 {
+                    "spdk-nvme (Path B)".into()
+                } else {
+                    "raw-uring (Path A)".into()
+                },
+                role: if d == 0 { DiskRole::Meta } else { DiskRole::Data },
+                capacity_bytes: 7_680_000_000_000,
+                free_bytes: 7_000_000_000_000,
+            });
+        }
+        cli.node_heartbeat(1, "rack-1", "127.0.0.1:19101", &disks)
+            .expect("first batched heartbeat");
+
+        let v1 = cli
+            .get_cluster_view_if_changed(0)
+            .expect("view fetch")
+            .expect("initial view must be returned");
+        assert_eq!(v1.disks.len(), 60);
+        let ep1 = v1.epoch;
+
+        // Second steady-state heartbeat over the SAME reused persistent TCP connection:
+        // must NOT bump epoch and must return `Ok(None)` (9-byte NotModified) on view poll!
+        cli.node_heartbeat(1, "rack-1", "127.0.0.1:19101", &disks)
+            .expect("second batched heartbeat on reused conn");
+        assert!(
+            cli.get_cluster_view_if_changed(ep1)
+                .expect("conditional view")
+                .is_none(),
+            "unchanged epoch must return 9-byte NotModified (None)"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = h.join();
     }
 }

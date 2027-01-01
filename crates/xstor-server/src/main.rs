@@ -4,7 +4,8 @@ use std::thread;
 use std::time::Instant;
 
 use xstor_cluster::{
-    CustodianConfig, CustodianService, DiskInfo, MetaShardServer, RootClient, RootServer,
+    CompactDiskHeartbeat, CustodianConfig, CustodianService, MetaShardServer, RootClient,
+    RootServer,
 };
 use xstor_core::{AlignedBuf, DeploymentProfile, DiskSpec, EngineConfig, IoBackendKind, NodeConfig};
 use xstor_engine::{ChunkStore, MultiDiskStore};
@@ -556,6 +557,41 @@ fn run_root_only(
     Arc::new(root_srv).serve().expect("RootServer error");
 }
 
+fn heartbeat_interval_ms() -> u64 {
+    std::env::var("XSTOR_HEARTBEAT_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(2_000)
+        .max(500)
+}
+
+/// Process-level compact batched heartbeat: packs ALL local disks into ONE tiny RPC (~23B/disk)
+/// over RootClient's persistent reused TCP connection (60-disk JBOD fits in 1 Ethernet MTU!).
+fn send_node_heartbeat(
+    cli: &RootClient,
+    node_id: u32,
+    rack: &str,
+    addr: &str,
+    node: &MultiDiskStore,
+    default_role: xstor_core::DiskRole,
+) {
+    let disks: Vec<CompactDiskHeartbeat> = node
+        .stats_per_disk()
+        .into_iter()
+        .map(|(did, prof, _path, st)| {
+            let role = node.disk(did).map(|e| e.role).unwrap_or(default_role);
+            CompactDiskHeartbeat {
+                disk_id: did,
+                profile: prof.name().to_string(),
+                role,
+                capacity_bytes: st.total_bytes,
+                free_bytes: st.free_bytes,
+            }
+        })
+        .collect();
+    let _ = cli.node_heartbeat(node_id, rack, addr, &disks);
+}
+
 /// Standalone Production Meta-Shard Process (`xstor-server meta`):
 /// Isolated OS process managing dedicated `role=meta` NVMe disk(s) or NVMe Namespaces directly
 /// via `xstor-engine::MultiDiskStore` (1× FUA + MetaLsmEngine + mlx5 uTCP), with zero Data-plane
@@ -582,24 +618,21 @@ fn run_meta_only(
         node.disks().len()
     );
 
+    let hb_ms = heartbeat_interval_ms();
     let mut profile_synced = false;
+    let mut last_view_epoch = 0u64;
     loop {
-        for (did, prof, _path, st) in node.stats_per_disk() {
-            let _ = root_cli.register_disk(&DiskInfo {
-                node_id,
-                rack: rack.clone(),
-                data_addr: advertise_addr.to_string(),
-                disk_id: did,
-                profile: prof.name().to_string(),
-                capacity_bytes: st.total_bytes,
-                free_bytes: st.free_bytes,
-                alive: true,
-                last_heartbeat_ms: 0,
-                role: xstor_core::DiskRole::Meta,
-            });
-        }
+        send_node_heartbeat(
+            &root_cli,
+            node_id,
+            &rack,
+            advertise_addr,
+            &node,
+            xstor_core::DiskRole::Meta,
+        );
 
-        if let Ok(view) = root_cli.get_cluster_view() {
+        if let Ok(Some(view)) = root_cli.get_cluster_view_if_changed(last_view_epoch) {
+            last_view_epoch = view.epoch;
             if !profile_synced {
                 if let Some(ref mp) = meta_profile {
                     if view.meta_storage_profile.is_empty() {
@@ -662,7 +695,7 @@ fn run_meta_only(
                 }
             }
         }
-        thread::sleep(std::time::Duration::from_secs(1));
+        thread::sleep(std::time::Duration::from_millis(hb_ms));
     }
 }
 
@@ -692,26 +725,17 @@ fn run_data_only(
     let hb_node = Arc::clone(&node);
     let hb_rack = rack;
     let hb_addr = actual_data_addr;
+    let hb_ms = heartbeat_interval_ms();
     thread::spawn(move || loop {
-        for (did, prof, _path, st) in hb_node.stats_per_disk() {
-            let role = hb_node
-                .disk(did)
-                .map(|e| e.role)
-                .unwrap_or(xstor_core::DiskRole::Data);
-            let _ = root_cli.register_disk(&DiskInfo {
-                node_id,
-                rack: hb_rack.clone(),
-                data_addr: hb_addr.clone(),
-                disk_id: did,
-                profile: prof.name().to_string(),
-                capacity_bytes: st.total_bytes,
-                free_bytes: st.free_bytes,
-                alive: true,
-                last_heartbeat_ms: 0,
-                role,
-            });
-        }
-        thread::sleep(std::time::Duration::from_secs(1));
+        send_node_heartbeat(
+            &root_cli,
+            node_id,
+            &hb_rack,
+            &hb_addr,
+            &hb_node,
+            xstor_core::DiskRole::Data,
+        );
+        thread::sleep(std::time::Duration::from_millis(hb_ms));
     });
 
     utcp_srv.serve().expect("uTCP data server error");
@@ -848,35 +872,25 @@ fn run_cluster_node(
     let hb_root_addr = root_addr.clone();
     let hb_running_meta = Arc::clone(&running_meta);
     let hb_meta_profile = meta_profile.clone();
-    let register_all = move |cli: &RootClient, n: &MultiDiskStore, r: &str, addr: &str| {
-        for (did, prof, _path, st) in n.stats_per_disk() {
-            let role = n
-                .disk(did)
-                .map(|e| e.role)
-                .unwrap_or(xstor_core::DiskRole::Any);
-            let _ = cli.register_disk(&DiskInfo {
-                node_id,
-                rack: r.to_string(),
-                data_addr: addr.to_string(),
-                disk_id: did,
-                profile: prof.name().to_string(),
-                capacity_bytes: st.total_bytes,
-                free_bytes: st.free_bytes,
-                alive: true,
-                last_heartbeat_ms: 0,
-                role,
-            });
-        }
-    };
+    let hb_ms = heartbeat_interval_ms();
     thread::spawn(move || {
         // Wait briefly for 5-node Root Raft election to complete on cold start.
         thread::sleep(std::time::Duration::from_millis(800));
         let mut profile_synced = false;
+        let mut last_view_epoch = 0u64;
         loop {
-            register_all(&hb_root, &hb_node, &hb_rack, &hb_addr);
+            send_node_heartbeat(
+                &hb_root,
+                node_id,
+                &hb_rack,
+                &hb_addr,
+                &hb_node,
+                xstor_core::DiskRole::Any,
+            );
 
             // Reconcile Root-scheduled Meta-Shard placements assigned to this node_id!
-            if let Ok(view) = hb_root.get_cluster_view() {
+            if let Ok(Some(view)) = hb_root.get_cluster_view_if_changed(last_view_epoch) {
+                last_view_epoch = view.epoch;
                 if !profile_synced {
                     if let Some(ref mp) = hb_meta_profile {
                         if view.meta_storage_profile.is_empty() {
@@ -941,7 +955,7 @@ fn run_cluster_node(
                 }
             }
 
-            thread::sleep(std::time::Duration::from_secs(1));
+            thread::sleep(std::time::Duration::from_millis(hb_ms));
         }
     });
 
